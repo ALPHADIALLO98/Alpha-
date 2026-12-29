@@ -407,5 +407,58 @@ const t = async (name, fn) => { try { await fn(); passed++; console.log('ok  ', 
     assert.equal((await call('GET', '/api/admin/audit', null, tTok)).s, 403);
   });
 
+  // ---------- stage 6: pay to enrol, contact ----------
+  let ns, nsTok;
+  await t('signup with chosen schools creates PENDING enrolments and unpaid invoices (no free access)', async () => {
+    const su = await call('POST', '/signup', { name: 'Pay Later', email: 'paylater@test.com', password: 'password1', enrollments: ['french', 'arabic', 'nonsense'] }, null);
+    assert.equal(su.s, 200); ns = su.d.user; nsTok = ns.sessionToken;
+    assert.deepEqual(ns.enrollments, [], 'nothing active yet');
+    assert.deepEqual(ns.pendingSchools.map(x => x.school_id).sort(), ['arabic', 'french']);
+    assert.ok(ns.pendingSchools.every(x => x.invoice_id && x.amount_cents === 1900));
+    assert.ok(ns.payment.instructions.length > 10 && ns.payment.whatsapp === '224626669434' || ns.payment.whatsapp.length > 5);
+    const d = await call('GET', '/api/me/dashboard', null, nsTok); assert.equal(d.d.schools.length, 0); assert.equal(d.d.pendingSchools.length, 2);
+    const inv = await call('GET', '/api/records/invoices', null, nsTok); assert.equal(inv.d.invoices.length, 2);
+    assert.ok((await call('GET', '/api/admin/invoices?q=paylater&status=unpaid')).d.total >= 2);
+  });
+  await t('admin confirming payment opens the school; cancelling an invoice cancels the request', async () => {
+    const invs = (await call('GET', '/api/admin/invoices?q=paylater&status=unpaid')).d.invoices;
+    const fr = invs.find(x => x.school_id === 'french'), ar = invs.find(x => x.school_id === 'arabic');
+    assert.equal((await call('POST', `/api/admin/invoices/${fr.id}/pay`, { note: 'MoMo' })).s, 200);
+    const me = await call('POST', '/me', {}, nsTok); assert.deepEqual(me.d.user.enrollments, ['french']);
+    assert.equal((await call('POST', `/api/admin/invoices/${ar.id}/void`, {})).s, 200);
+    const me2 = await call('POST', '/me', {}, nsTok); assert.equal(me2.d.user.pendingSchools.length, 0);
+    const n = await call('GET', '/api/messages/notifications', null, nsTok); assert.ok(n.d.notifications.some(x => /school is open/i.test(x.title)));
+  });
+  await t('student can request another school; cannot request one already owned', async () => {
+    assert.equal((await call('POST', '/api/me/request-school', { school_id: 'french' }, nsTok)).s, 400);
+    assert.equal((await call('POST', '/api/me/request-school', { school_id: 'zzz' }, nsTok)).s, 400);
+    const r1 = await call('POST', '/api/me/request-school', { school_id: 'it' }, nsTok); assert.equal(r1.s, 201); assert.ok(r1.d.request.amount_cents > 0); assert.ok(r1.d.payment.instructions);
+    assert.equal((await call('POST', '/api/me/request-school', { school_id: 'it' }, nsTok)).s, 201, 'asking twice does not duplicate');
+    assert.equal((await call('GET', '/api/records/invoices', null, nsTok)).d.invoices.filter(x => x.school_id === 'it').length, 1);
+    assert.equal((await call('POST', '/api/me/request-school', { school_id: 'it' }, tTok)).s, 403, 'teachers cannot');
+  });
+  await t('certificates need an active enrolment', async () => {
+    const c = await call('GET', '/api/records/certificates', null, nsTok); assert.equal(c.d.eligible.length, 0);
+  });
+  await t('settings: payment instructions and email validated', async () => {
+    assert.equal((await call('PUT', '/api/admin/settings', { academy_email: 'not-an-email' })).s, 400);
+    assert.equal((await call('PUT', '/api/admin/settings', { payment_instructions: 'x'.repeat(1001) })).s, 400);
+    const ok = await call('PUT', '/api/admin/settings', { payment_instructions: 'MoMo 024 000 0000 (Alpha Academy)', academy_email: 'alphalearningacademyy@gmail.com' }); assert.equal(ok.s, 200);
+    assert.equal((await call('GET', '/api/records/invoices', null, nsTok)).s, 200);
+    const info = await call('GET', '/api/contact-info', null, null); assert.equal(info.d.email, 'alphalearningacademyy@gmail.com');
+  });
+  await t('contact form: validation, honeypot, admin notified, rate limited', async () => {
+    assert.equal((await call('POST', '/api/contact', { name: '', email: 'a@b.com', message: 'Hello there' }, null)).s, 400);
+    assert.equal((await call('POST', '/api/contact', { name: 'Ama', email: 'bad', message: 'Hello there' }, null)).s, 400, 'needs email or phone');
+    assert.equal((await call('POST', '/api/contact', { name: 'Ama', email: 'ama@x.com', message: 'hi' }, null)).s, 400, 'too short');
+    assert.equal((await call('POST', '/api/contact', { name: 'Bot', email: 'bot@x.com', message: 'buy stuff now', website: 'http://spam' }, null)).s, 200);
+    const before = (await call('GET', '/api/messages/notifications', null, AT)).d.notifications.filter(x => x.kind === 'contact').length;
+    assert.equal((await call('POST', '/api/contact', { name: 'Ama', phone: '+233201234567', message: 'How do I join the French school?' }, null)).s, 200);
+    const after = (await call('GET', '/api/messages/notifications', null, AT)).d.notifications.filter(x => x.kind === 'contact');
+    assert.equal(after.length, before + 1, 'bot did not notify, real message did'); assert.match(after[0].body, /French school/);
+    for (let i = 0; i < 4; i++) await call('POST', '/api/contact', { name: 'Ama', email: 'ama@x.com', message: 'message number ' + i }, null);
+    assert.equal((await call('POST', '/api/contact', { name: 'Ama', email: 'ama@x.com', message: 'one more please' }, null)).s, 429);
+  });
+
   console.log(`\n${passed} passed`);
 })();

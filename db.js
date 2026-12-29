@@ -70,9 +70,34 @@ async function addEnrollment(userId, schoolId, source = 'admin') {
   await q(`INSERT INTO enrollments (user_id,school_id,status,source) VALUES ($1,$2,'active',$3)
            ON CONFLICT (user_id,school_id) DO UPDATE SET status='active'`, [userId, schoolId, source]);
 }
+// A student asks for a school: the enrolment waits as 'pending' and an unpaid invoice is created.
+async function requestSchool(userId, schoolId) {
+  const sc = (await q('SELECT id, name, monthly_price_cents FROM schools WHERE id=$1', [schoolId])).rows[0];
+  if (!sc) throw new Error('Unknown school.');
+  const cur = (await q('SELECT status FROM enrollments WHERE user_id=$1 AND school_id=$2', [userId, schoolId])).rows[0];
+  if (cur && cur.status === 'active') throw new Error('You are already enrolled in ' + sc.name + '.');
+  await q(`INSERT INTO enrollments (user_id,school_id,status,source) VALUES ($1,$2,'pending','signup')
+           ON CONFLICT (user_id,school_id) DO UPDATE SET status='pending'`, [userId, schoolId]);
+  const period = new Date().toISOString().slice(0, 7);
+  const days = Number(await setting('invoice_due_days', '7')) || 7;
+  const due = new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+  await q(`INSERT INTO invoices (user_id,school_id,period,amount_cents,due_on) VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT (user_id,school_id,period) DO UPDATE SET status='unpaid' WHERE invoices.status='void'`, [userId, schoolId, period, sc.monthly_price_cents, due]);
+  const inv = (await q("SELECT id, amount_cents, due_on FROM invoices WHERE user_id=$1 AND school_id=$2 AND period=$3", [userId, schoolId, period])).rows[0];
+  return { school_id: sc.id, school: sc.name, invoice_id: inv.id, amount_cents: inv.amount_cents, due_on: inv.due_on };
+}
+async function paymentInfo() {
+  return { instructions: await setting('payment_instructions', ''), whatsapp: await setting('academy_whatsapp', ''), email: await setting('academy_email', '') };
+}
+async function pendingSchoolsOf(userId) {
+  return (await q(`SELECT e.school_id, s.name AS school, i.id AS invoice_id, i.amount_cents, i.due_on, i.status AS invoice_status
+      FROM enrollments e JOIN schools s ON s.id=e.school_id
+      LEFT JOIN LATERAL (SELECT * FROM invoices x WHERE x.user_id=e.user_id AND x.school_id=e.school_id AND x.status='unpaid' ORDER BY x.period DESC LIMIT 1) i ON TRUE
+      WHERE e.user_id=$1 AND e.status='pending' ORDER BY e.school_id`, [userId])).rows;
+}
 async function toPublicUser(u, token) {
   return { id: u.id, name: u.name, email: u.email, role: u.role,
-           enrollments: await enrollmentsOf(u.id), mustChangePassword: u.must_change_password,
+           enrollments: await enrollmentsOf(u.id), pendingSchools: await pendingSchoolsOf(u.id), payment: await paymentInfo(), mustChangePassword: u.must_change_password,
            sessionToken: token };
 }
 async function audit(actorId, action, entity, entityId, detail) {
@@ -107,4 +132,4 @@ async function ensureAdmin() {
 }
 
 module.exports = { pool, q, migrate, hashPassword, checkPassword, createSession, userByToken, destroySession,
-  destroyUserSessions, getUserByEmail, createUser, verifyLogin, addEnrollment, enrollmentsOf, toPublicUser, audit, ensureAdmin, norm, notify, parentIds, familyOf, setting };
+  destroyUserSessions, getUserByEmail, createUser, verifyLogin, addEnrollment, requestSchool, paymentInfo, pendingSchoolsOf, enrollmentsOf, toPublicUser, audit, ensureAdmin, norm, notify, parentIds, familyOf, setting };

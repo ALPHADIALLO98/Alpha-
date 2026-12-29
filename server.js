@@ -81,6 +81,13 @@ app.post('/signup', wrap(async (req, res) => {
   try {
     const needApproval = (await db.setting('require_approval', 'false')) === 'true';
     const user = await db.createUser({ name, email, password, role: 'student', status: needApproval ? 'pending' : 'active' });
+    const wanted = [...new Set(Array.isArray(enrollments) ? enrollments.map(String) : [])].slice(0, 6);
+    const requested = [];
+    for (const sid of wanted) { try { requested.push(await db.requestSchool(user.id, sid)); } catch (e) { /* ignore unknown school ids */ } }
+    if (requested.length) {
+      const admins = (await db.q("SELECT id FROM users WHERE role='admin' AND status='active'")).rows.map(r => r.id);
+      await db.notify(admins, 'registration', 'New student waiting to pay', `${user.name} (${user.email}) asked for: ${requested.map(x => x.school).join(', ')}.`, 'admin/index.html#invoices');
+    }
     if (needApproval) {
       const admins = (await db.q("SELECT id FROM users WHERE role='admin' AND status='active'")).rows.map(r => r.id);
       await db.notify(admins, 'registration', 'New registration waiting', `${user.name} (${user.email}) is waiting for approval.`, 'admin/index.html#approvals');

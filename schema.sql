@@ -270,6 +270,17 @@ CREATE TABLE IF NOT EXISTS waitlist (
 );
 ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS join_url  TEXT;
 ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS start_url TEXT;
+-- Stage 6: students request a school and pay manually; the enrolment waits as 'pending'
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname='enrollments_status_check') THEN
+    ALTER TABLE enrollments DROP CONSTRAINT enrollments_status_check;
+  END IF;
+  ALTER TABLE enrollments ADD CONSTRAINT enrollments_status_check CHECK (status IN ('active','pending','cancelled','expired'));
+EXCEPTION WHEN others THEN NULL; END $$;
+INSERT INTO settings (key, value) VALUES ('academy_whatsapp', '224626669434') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('academy_email', 'alphalearningacademyy@gmail.com') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('payment_instructions', 'To activate your school, send the monthly fee and then message the academy on WhatsApp with your name and the school. We confirm your payment and open your school the same day.') ON CONFLICT (key) DO NOTHING;
+
 -- Stage 5: teacher pay, session confirmation, automatic join links
 ALTER TABLE users ADD COLUMN IF NOT EXISTS hourly_rate_cents INTEGER CHECK (hourly_rate_cents IS NULL OR hourly_rate_cents >= 0);
 ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ;
