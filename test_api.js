@@ -356,5 +356,56 @@ const t = async (name, fn) => { try { await fn(); passed++; console.log('ok  ', 
     assert.equal((await call('PUT', `/api/teacher/sessions/${sid}/link`, { join_url: 'https://zoom.us/j/1' }, global.S2)).s, 403);
   });
 
+  // ---------- stage 5 ----------
+  await t('new sessions get an automatic join link', async () => {
+    const r1 = await call('POST', `/api/admin/classes/${tk.id}/sessions`, { topic: 'Auto link', starts_at: new Date(Date.now() + 40 * 86400000).toISOString(), duration_min: 30 });
+    assert.equal(r1.s, 201); assert.match((r1.d.sessions || [r1.d.session])[0].join_url, /^https:\/\/meet\.jit\.si\/ALA-[0-9a-f]{16}$/);
+  });
+  let period, tcr;
+  await t('payroll: marking attendance counts the class as taught (waiting for confirmation)', async () => {
+    tcr = (await call('GET', '/api/admin/users?role=teacher&limit=5')).d.users.find(x => x.id === teacher.id);
+    const sess = (await call('GET', `/api/teacher/classes/${tk.id}`, null, tTok)).d.sessions.find(x => x.id === global.SES.id);
+    period = new Date(sess.starts_at).toISOString().slice(0, 7);
+    assert.equal((await call('PUT', `/api/teacher/sessions/${sess.id}/attendance`, { marks: [{ user_id: stu2.id, status: 'present' }] }, tTok)).s, 200);
+    const p = (await call('GET', '/api/admin/payroll?period=' + period)).d; const row = p.teachers.find(x => x.id === teacher.id);
+    assert.equal(row.waiting_min, 60); assert.equal(row.confirmed_min, 0); assert.equal(row.amount_cents, null === row.hourly_rate_cents ? null : row.amount_cents);
+  });
+  await t('payroll: cannot pay without rate or confirmed hours; rate validated', async () => {
+    assert.equal((await call('PUT', `/api/admin/teachers/${teacher.id}/rate`, { hourly_rate: -3 })).s, 400);
+    assert.equal((await call('PUT', `/api/admin/teachers/${teacher.id}/rate`, { hourly_rate: 'abc' })).s, 400);
+    assert.equal((await call('PUT', `/api/admin/teachers/${stu2.id}/rate`, { hourly_rate: 5 })).s, 404, 'only teachers');
+    assert.equal((await call('POST', '/api/admin/payroll/pay', { period, teacher_id: teacher.id })).s, 400, 'no rate yet');
+    assert.equal((await call('PUT', `/api/admin/teachers/${teacher.id}/rate`, { hourly_rate: 8.5 })).s, 200);
+    assert.equal((await call('POST', '/api/admin/payroll/pay', { period, teacher_id: teacher.id })).s, 400, 'nothing confirmed');
+    assert.equal((await call('PUT', `/api/admin/teachers/${teacher.id}/rate`, { hourly_rate: 8.5 }, tTok)).s, 403, 'teacher cannot set own rate');
+  });
+  await t('payroll: confirm, calculate (1h x 8.50), pay once, locked afterwards, csv', async () => {
+    assert.equal((await call('POST', '/api/admin/payroll/confirm', { period: 'bad' })).s, 400);
+    assert.equal((await call('POST', '/api/admin/payroll/confirm', { period, teacher_id: teacher.id })).d.confirmed, 1);
+    const row = (await call('GET', '/api/admin/payroll?period=' + period)).d.teachers.find(x => x.id === teacher.id);
+    assert.equal(row.confirmed_min, 60); assert.equal(row.amount_cents, 850);
+    const h = (await call('GET', '/api/teacher/hours?period=' + period, null, tTok)).d; assert.equal(h.confirmed_min, 60); assert.equal(h.amount_cents, 850);
+    assert.equal((await call('POST', '/api/admin/payroll/pay', { period, teacher_id: teacher.id, note: 'Bank transfer' })).d.amount_cents, 850);
+    assert.equal((await call('POST', '/api/admin/payroll/pay', { period, teacher_id: teacher.id })).s, 400, 'no double payment');
+    assert.equal((await call('PUT', `/api/teacher/sessions/${global.SES.id}/attendance`, { marks: [{ user_id: stu2.id, status: 'late' }] }, tTok)).s, 200);
+    const after = (await call('GET', '/api/admin/payroll?period=' + period)).d.teachers.find(x => x.id === teacher.id);
+    assert.equal(after.paid_amount_cents, 850, 'paid snapshot does not change');
+    const c = await call('GET', '/api/admin/payroll.csv?period=' + period); assert.equal(c.s, 200); assert.match(c.d, /Tea Cher/); assert.match(c.d, /paid/);
+    const ss = await call('GET', `/api/admin/payroll/${teacher.id}/sessions?period=${period}`); assert.ok(ss.d.sessions.length >= 1);
+    assert.equal((await call('GET', '/api/admin/payroll', null, tTok)).s, 403);
+  });
+  await t('teacher today list and unmarked past classes', async () => {
+    const td = await call('GET', '/api/teacher/today', null, tTok); assert.equal(td.s, 200); assert.ok(Array.isArray(td.d.soon) && Array.isArray(td.d.unmarked));
+    const un = await call('GET', '/api/admin/unmarked-sessions'); assert.equal(un.s, 200); assert.ok(Array.isArray(un.d.sessions));
+    assert.equal((await call('GET', '/api/admin/unmarked-sessions', null, tTok)).s, 403);
+  });
+  await t('audit log: filters and csv', async () => {
+    const f = await call('GET', '/api/admin/audit?action=payroll'); assert.ok(f.d.entries.length >= 2); assert.ok(f.d.entries.every(e => /payroll/.test(e.action)));
+    assert.equal((await call('GET', '/api/admin/audit?action=zzzznothing')).d.total, 0);
+    assert.ok((await call('GET', '/api/admin/audit?actor=admin&from=2020-01-01&to=2099-01-01')).d.total > 0);
+    const c = await call('GET', '/api/admin/audit.csv?action=payroll'); assert.equal(c.s, 200); assert.ok(c.d.startsWith('created_at,actor'));
+    assert.equal((await call('GET', '/api/admin/audit', null, tTok)).s, 403);
+  });
+
   console.log(`\n${passed} passed`);
 })();

@@ -270,6 +270,26 @@ CREATE TABLE IF NOT EXISTS waitlist (
 );
 ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS join_url  TEXT;
 ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS start_url TEXT;
+-- Stage 5: teacher pay, session confirmation, automatic join links
+ALTER TABLE users ADD COLUMN IF NOT EXISTS hourly_rate_cents INTEGER CHECK (hourly_rate_cents IS NULL OR hourly_rate_cents >= 0);
+ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ;
+ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS confirmed_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS zoom_meeting_id TEXT;
+ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS zoom_passcode TEXT;
+CREATE TABLE IF NOT EXISTS payroll_payments (
+  id            SERIAL PRIMARY KEY,
+  teacher_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  period        TEXT NOT NULL CHECK (period ~ '^\d{4}-(0[1-9]|1[0-2])$'),
+  minutes       INTEGER NOT NULL CHECK (minutes >= 0),
+  rate_cents    INTEGER NOT NULL CHECK (rate_cents >= 0),
+  amount_cents  INTEGER NOT NULL CHECK (amount_cents >= 0),
+  note          TEXT,
+  paid_by       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  paid_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (teacher_id, period)
+);
+UPDATE class_sessions SET join_url = 'https://meet.jit.si/ALA-' || substr(md5(random()::text || id::text), 1, 12)
+  WHERE join_url IS NULL AND status IN ('scheduled','live') AND starts_at > now() - interval '1 day';
 INSERT INTO schools (id, name, monthly_price_cents) VALUES
  ('english','English Language',1900),('french','French Language',1900),('arabic','Arabic & Islamic Studies',1900),('it','IT School',1900)
 ON CONFLICT (id) DO NOTHING;
