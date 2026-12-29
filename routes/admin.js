@@ -303,9 +303,15 @@ r.post('/classes/:id/sessions', wrap(async (req, res) => {
     }
   }
   const made = [];
+  const zoom = require('./zoom');
+  const ct = (await q('SELECT title FROM classes WHERE id=$1', [cid])).rows[0].title;
   for (let i = 0; i < weeks; i++) {
     const d = new Date(start.getTime() + i * 7 * 86400000);
-    made.push((await q('INSERT INTO class_sessions (class_id,topic,starts_at,duration_min) VALUES ($1,$2,$3,$4) RETURNING *', [cid, String(topic).trim(), d.toISOString(), dur])).rows[0]);
+    let join = 'https://meet.jit.si/ALA-' + crypto.randomBytes(8).toString('hex'), startUrl = null, zid = null, zpw = null;
+    if (zoom.configured()) {
+      try { const m = await zoom.createMeeting({ topic: `${ct}: ${String(topic).trim()}`, startsAt: d, durationMin: dur }); join = m.joinUrl; startUrl = m.startUrl; zid = m.id; zpw = m.passcode; } catch (e) { /* keep the automatic room if Zoom refuses */ }
+    }
+    made.push((await q('INSERT INTO class_sessions (class_id,topic,starts_at,duration_min,join_url,start_url,zoom_meeting_id,zoom_passcode) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *', [cid, String(topic).trim(), d.toISOString(), dur, join, startUrl, zid, zpw])).rows[0]);
   }
   await db.audit(req.user.id, 'session.create', 'class', cid, { count: made.length, first: made[0].starts_at });
   res.status(201).json({ sessions: made });
@@ -315,7 +321,7 @@ r.patch('/sessions/:id', wrap(async (req, res) => {
   if (b.topic !== undefined) { v.push(String(b.topic).trim()); sets.push(`topic=$${v.length}`); }
   if (b.starts_at !== undefined) { const d = new Date(b.starts_at); if (isNaN(d)) return bad(res, 'Invalid date.'); v.push(d.toISOString()); sets.push(`starts_at=$${v.length}`); }
   if (b.duration_min !== undefined) { const n = intOr(b.duration_min, 0); if (n < 5 || n > 480) return bad(res, 'Duration must be between 5 and 480 minutes.'); v.push(n); sets.push(`duration_min=$${v.length}`); }
-  if (b.status !== undefined) { if (!['scheduled', 'live', 'completed', 'cancelled'].includes(b.status)) return bad(res, 'Invalid status.'); v.push(b.status); sets.push(`status=$${v.length}`); }
+  if (b.status !== undefined) { if (!['scheduled', 'live', 'completed', 'cancelled'].includes(b.status)) return bad(res, 'Invalid status.'); v.push(b.status); sets.push(`status=$${v.length}`);  if (b.status !== 'completed') sets.push('confirmed_at=NULL, confirmed_by=NULL'); }
   if (!sets.length) return bad(res, 'Nothing to update.');
   v.push(intOr(req.params.id, 0));
   const s = (await q(`UPDATE class_sessions SET ${sets.join(',')} WHERE id=$${v.length} RETURNING *`, v)).rows[0];
@@ -652,11 +658,107 @@ r.get('/reports/:name.csv', wrap(async (req, res) => {
 }));
 
 // ---------- audit log ----------
+function auditFilter(req) {
+  const w = [], v = [];
+  if (req.query.action) { v.push(like(req.query.action)); w.push(`a.action ILIKE $${v.length}`); }
+  if (req.query.actor) { v.push(like(req.query.actor)); w.push(`(u.name ILIKE $${v.length} OR u.email ILIKE $${v.length})`); }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(req.query.from || '')) { v.push(req.query.from); w.push(`a.created_at >= $${v.length}::date`); }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(req.query.to || '')) { v.push(req.query.to); w.push(`a.created_at < $${v.length}::date + 1`); }
+  return { where: w.length ? 'WHERE ' + w.join(' AND ') : '', v };
+}
 r.get('/audit', wrap(async (req, res) => {
-  const { limit, offset, page: p } = page(req);
-  const total = (await q('SELECT count(*)::int AS n FROM audit_log')).rows[0].n;
-  const rows = (await q(`SELECT a.*, u.name AS actor FROM audit_log a LEFT JOIN users u ON u.id=a.actor_id ORDER BY a.id DESC LIMIT ${limit} OFFSET ${offset}`)).rows;
+  const { limit, offset, page: p } = page(req); const f = auditFilter(req);
+  const total = (await q(`SELECT count(*)::int AS n FROM audit_log a LEFT JOIN users u ON u.id=a.actor_id ${f.where}`, f.v)).rows[0].n;
+  const rows = (await q(`SELECT a.*, u.name AS actor FROM audit_log a LEFT JOIN users u ON u.id=a.actor_id ${f.where} ORDER BY a.id DESC LIMIT ${limit} OFFSET ${offset}`, f.v)).rows;
   res.json({ entries: rows, total, page: p, limit });
+}));
+r.get('/audit.csv', wrap(async (req, res) => {
+  const f = auditFilter(req);
+  const rows = (await q(`SELECT a.created_at, coalesce(u.name,'System') AS actor, a.action, a.entity, a.entity_id, a.detail FROM audit_log a LEFT JOIN users u ON u.id=a.actor_id ${f.where} ORDER BY a.id DESC LIMIT 20000`, f.v)).rows
+    .map(x => ({ ...x, detail: x.detail ? JSON.stringify(x.detail) : '' }));
+  res.type('text/csv').attachment('audit-log.csv').send(csv(rows, ['created_at', 'actor', 'action', 'entity', 'entity_id', 'detail']));
+}));
+
+// ---------- classes that were held but never marked ----------
+r.get('/unmarked-sessions', wrap(async (req, res) => res.json({ sessions: (await q(
+  `SELECT cs.id, cs.topic, cs.starts_at, cs.duration_min, k.title AS class_title, t.name AS teacher
+   FROM class_sessions cs JOIN classes k ON k.id=cs.class_id LEFT JOIN users t ON t.id=k.teacher_id
+   WHERE cs.status='scheduled' AND cs.starts_at + (cs.duration_min || ' minutes')::interval < now()
+     AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.session_id=cs.id) ORDER BY cs.starts_at DESC LIMIT 200`)).rows })));
+
+// ---------- teacher pay ----------
+const periodOk = (p) => /^\d{4}-(0[1-9]|1[0-2])$/.test(String(p || ''));
+const PAYSQL = `SELECT t.id, t.name, t.email, t.hourly_rate_cents,
+   coalesce(sum(cs.duration_min) FILTER (WHERE cs.status='completed' AND cs.confirmed_at IS NOT NULL),0)::int AS confirmed_min,
+   coalesce(sum(cs.duration_min) FILTER (WHERE cs.status='completed' AND cs.confirmed_at IS NULL),0)::int AS waiting_min,
+   count(*) FILTER (WHERE cs.status='scheduled' AND cs.starts_at + (cs.duration_min || ' minutes')::interval < now())::int AS unmarked,
+   pp.id AS paid_id, pp.paid_at, pp.amount_cents AS paid_amount_cents, pp.minutes AS paid_min, pp.note AS paid_note
+   FROM users t
+   LEFT JOIN classes k ON k.teacher_id=t.id
+   LEFT JOIN class_sessions cs ON cs.class_id=k.id AND to_char(cs.starts_at AT TIME ZONE 'UTC','YYYY-MM')=$1
+   LEFT JOIN payroll_payments pp ON pp.teacher_id=t.id AND pp.period=$1
+   WHERE t.role='teacher' AND t.status='active'
+   GROUP BY t.id, pp.id ORDER BY t.name`;
+const payRow = (x) => ({ ...x, amount_cents: x.hourly_rate_cents == null ? null : Math.round(x.confirmed_min * x.hourly_rate_cents / 60) });
+r.get('/payroll', wrap(async (req, res) => {
+  const period = periodOk(req.query.period) ? req.query.period : new Date().toISOString().slice(0, 7);
+  const rows = (await q(PAYSQL, [period])).rows.map(payRow);
+  res.json({ period, teachers: rows, total_cents: rows.reduce((s, x) => s + (x.paid_id ? x.paid_amount_cents : (x.amount_cents || 0)), 0) });
+}));
+r.get('/payroll.csv', wrap(async (req, res) => {
+  const period = periodOk(req.query.period) ? req.query.period : new Date().toISOString().slice(0, 7);
+  const rows = (await q(PAYSQL, [period])).rows.map(payRow).map(x => ({ period, teacher: x.name, email: x.email,
+    hours_confirmed: (x.confirmed_min / 60).toFixed(2), hours_waiting_confirmation: (x.waiting_min / 60).toFixed(2),
+    hourly_rate: x.hourly_rate_cents == null ? '' : (x.hourly_rate_cents / 100).toFixed(2),
+    amount: x.paid_id ? (x.paid_amount_cents / 100).toFixed(2) : x.amount_cents == null ? '' : (x.amount_cents / 100).toFixed(2),
+    status: x.paid_id ? 'paid' : 'unpaid', paid_on: x.paid_at ? new Date(x.paid_at).toISOString().slice(0, 10) : '' }));
+  res.type('text/csv').attachment(`teacher-pay-${period}.csv`).send(csv(rows, ['period', 'teacher', 'email', 'hours_confirmed', 'hours_waiting_confirmation', 'hourly_rate', 'amount', 'status', 'paid_on']));
+}));
+r.get('/payroll/:teacherId/sessions', wrap(async (req, res) => {
+  const period = periodOk(req.query.period) ? req.query.period : new Date().toISOString().slice(0, 7);
+  const rows = (await q(`SELECT cs.id, cs.topic, cs.starts_at, cs.duration_min, cs.status, cs.confirmed_at, k.title AS class_title,
+      (SELECT count(*)::int FROM attendance a WHERE a.session_id=cs.id) AS marked,
+      (SELECT count(*)::int FROM attendance a WHERE a.session_id=cs.id AND a.status IN ('present','late')) AS attended
+      FROM class_sessions cs JOIN classes k ON k.id=cs.class_id WHERE k.teacher_id=$1 AND to_char(cs.starts_at AT TIME ZONE 'UTC','YYYY-MM')=$2 AND cs.status<>'cancelled' ORDER BY cs.starts_at`,
+    [intOr(req.params.teacherId, 0), period])).rows;
+  res.json({ period, sessions: rows });
+}));
+r.put('/teachers/:id/rate', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0), rate = Number(req.body.hourly_rate);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 10000) return bad(res, 'Enter the hourly rate as a number, for example 8.50');
+  const u = (await q("UPDATE users SET hourly_rate_cents=$1 WHERE id=$2 AND role='teacher' RETURNING id", [Math.round(rate * 100), id])).rows[0];
+  if (!u) return bad(res, 'Teacher not found.', 404);
+  await db.audit(req.user.id, 'teacher.rate', 'user', id, { hourly_rate: rate });
+  res.json({ ok: true });
+}));
+r.post('/payroll/confirm', wrap(async (req, res) => {
+  const { period, teacher_id } = req.body || {};
+  if (!periodOk(period)) return bad(res, 'Choose a month.');
+  if (teacher_id && (await q('SELECT 1 FROM payroll_payments WHERE teacher_id=$1 AND period=$2', [intOr(teacher_id, 0), period])).rowCount) return bad(res, 'This month is already paid for this teacher.');
+  const ids = Array.isArray(req.body.session_ids) ? req.body.session_ids.map(x => intOr(x, 0)) : null;
+  const n = (await q(`UPDATE class_sessions cs SET confirmed_at=now(), confirmed_by=$3 FROM classes k
+      WHERE k.id=cs.class_id AND cs.status='completed' AND cs.confirmed_at IS NULL AND to_char(cs.starts_at AT TIME ZONE 'UTC','YYYY-MM')=$1
+        AND ($2::int IS NULL OR k.teacher_id=$2) AND ($4::int[] IS NULL OR cs.id = ANY($4::int[]))
+        AND NOT EXISTS (SELECT 1 FROM payroll_payments pp WHERE pp.teacher_id=k.teacher_id AND pp.period=$1)`,
+    [period, teacher_id ? intOr(teacher_id, 0) : null, req.user.id, ids])).rowCount;
+  await db.audit(req.user.id, 'payroll.confirm', 'payroll', period, { teacher_id: teacher_id || 'all', sessions: n });
+  res.json({ confirmed: n });
+}));
+r.post('/payroll/pay', wrap(async (req, res) => {
+  const { period, teacher_id, note } = req.body || {};
+  if (!periodOk(period)) return bad(res, 'Choose a month.');
+  const row = (await q(PAYSQL, [period])).rows.map(payRow).find(x => x.id === intOr(teacher_id, 0));
+  if (!row) return bad(res, 'Teacher not found.', 404);
+  if (row.paid_id) return bad(res, 'This month is already marked as paid for this teacher.');
+  if (row.hourly_rate_cents == null) return bad(res, 'Set this teacher\u2019s hourly rate first.');
+  if (row.confirmed_min <= 0) return bad(res, 'There are no confirmed hours to pay. Confirm the classes first.');
+  try {
+    await q('INSERT INTO payroll_payments (teacher_id,period,minutes,rate_cents,amount_cents,note,paid_by) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+      [row.id, period, row.confirmed_min, row.hourly_rate_cents, row.amount_cents, note ? String(note).slice(0, 200) : null, req.user.id]);
+  } catch (e) { if (e.code === '23505') return bad(res, 'This month is already marked as paid for this teacher.'); throw e; }
+  await db.audit(req.user.id, 'payroll.pay', 'user', row.id, { period, minutes: row.confirmed_min, amount_cents: row.amount_cents });
+  await db.notify([row.id], 'payment', `Pay for ${period} recorded`, `${(row.confirmed_min / 60).toFixed(2)} hours, ${(row.amount_cents / 100).toFixed(2)} USD.`, 'teacher.html');
+  res.json({ ok: true, amount_cents: row.amount_cents });
 }));
 
 module.exports = r;

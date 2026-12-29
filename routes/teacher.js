@@ -73,6 +73,7 @@ r.put('/sessions/:id/attendance', wrap(async (req, res) => {
     const fam = await db.familyOf(int(m.user_id));
     await db.notify(fam, 'attendance', 'Marked absent', 'Absent from today\u2019s live class. Please contact the teacher if this is a mistake.', 'student.html');
   }
+  await q("UPDATE class_sessions SET status='completed' WHERE id=$1 AND status IN ('scheduled','live')", [s.id]);
   await db.audit(req.user.id, 'attendance.mark', 'session', s.id, { count: marks.length });
   res.json({ ok: true });
 }));
@@ -212,6 +213,23 @@ r.post('/sessions/:id/zoom', wrap(async (req, res) => {
     await tellClass(s, 'Zoom class ready');
     res.json({ ok: true, join_url: m.joinUrl, start_url: m.startUrl });
   } catch (e) { return bad(res, e.message, e.code === 'NOT_CONFIGURED' ? 409 : 502); }
+}));
+
+// ---- today / needs attention / my hours ----
+r.get('/today', wrap(async (req, res) => {
+  const base = `SELECT cs.id, cs.class_id, cs.topic, cs.starts_at, cs.duration_min, cs.join_url, cs.start_url, k.title AS class_title FROM class_sessions cs JOIN classes k ON k.id=cs.class_id WHERE k.teacher_id=$1`;
+  const soon = (await q(`${base} AND cs.status IN ('scheduled','live') AND cs.starts_at < now() + interval '24 hours' AND cs.starts_at + (cs.duration_min || ' minutes')::interval > now() ORDER BY cs.starts_at`, [req.user.id])).rows;
+  const unmarked = (await q(`${base} AND cs.status='scheduled' AND cs.starts_at + (cs.duration_min || ' minutes')::interval < now() AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.session_id=cs.id) ORDER BY cs.starts_at DESC LIMIT 50`, [req.user.id])).rows;
+  res.json({ soon, unmarked });
+}));
+r.get('/hours', wrap(async (req, res) => {
+  const period = /^\d{4}-(0[1-9]|1[0-2])$/.test(req.query.period || '') ? req.query.period : new Date().toISOString().slice(0, 7);
+  const x = (await q(`SELECT coalesce(sum(cs.duration_min) FILTER (WHERE cs.status='completed' AND cs.confirmed_at IS NOT NULL),0)::int AS confirmed_min,
+      coalesce(sum(cs.duration_min) FILTER (WHERE cs.status='completed' AND cs.confirmed_at IS NULL),0)::int AS waiting_min
+      FROM class_sessions cs JOIN classes k ON k.id=cs.class_id WHERE k.teacher_id=$1 AND to_char(cs.starts_at AT TIME ZONE 'UTC','YYYY-MM')=$2`, [req.user.id, period])).rows[0];
+  const rate = (await q('SELECT hourly_rate_cents FROM users WHERE id=$1', [req.user.id])).rows[0].hourly_rate_cents;
+  const paid = (await q('SELECT amount_cents, paid_at FROM payroll_payments WHERE teacher_id=$1 AND period=$2', [req.user.id, period])).rows[0] || null;
+  res.json({ period, ...x, hourly_rate_cents: rate, amount_cents: rate == null ? null : Math.round(x.confirmed_min * rate / 60), paid });
 }));
 
 module.exports = r;
