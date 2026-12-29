@@ -60,7 +60,7 @@ r.get('/invoices', wrap(async (req, res) => {
 r.get('/invoices/:id', wrap(async (req, res) => {
   const i = (await q(`${INV} WHERE i.id=$1`, [int(req.params.id)])).rows[0];
   if (!i || !(await mayView(req.user, i.user_id)) || req.user.role === 'teacher') return bad(res, 'Invoice not found.', 404);
-  res.json({ invoice: i, academy: { name: 'Alpha Learning Academy', whatsapp: await db.setting('academy_whatsapp', '') } });
+  res.json({ invoice: i, academy: { name: 'Alpha Learning Academy', whatsapp: await db.setting('academy_whatsapp', ''), email: await db.setting('academy_email', ''), instructions: await db.setting('payment_instructions', '') } });
 }));
 
 // ---- certificates ----
@@ -81,7 +81,7 @@ async function certificateStatus(uid) {
   const eligible = (await q(`SELECT co.id AS course_id, co.title AS course, s.name AS school FROM courses co JOIN schools s ON s.id=co.school_id
       JOIN (SELECT school_id, track, course, count(*) AS done FROM lesson_progress WHERE user_id=$1 AND completed GROUP BY 1,2,3) p
         ON p.school_id=co.school_id AND p.track=co.track AND p.course=co.slug
-      WHERE co.lessons > 0 AND p.done >= co.lessons AND NOT EXISTS (SELECT 1 FROM certificates ce WHERE ce.user_id=$1 AND ce.course_id=co.id)`, [uid])).rows;
+      WHERE co.lessons > 0 AND p.done >= co.lessons AND EXISTS (SELECT 1 FROM enrollments en WHERE en.user_id=$1 AND en.school_id=co.school_id AND en.status='active') AND NOT EXISTS (SELECT 1 FROM certificates ce WHERE ce.user_id=$1 AND ce.course_id=co.id)`, [uid])).rows;
   return { certificates: mine, eligible };
 }
 r.post('/certificates/claim', wrap(async (req, res) => {

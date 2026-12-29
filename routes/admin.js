@@ -423,6 +423,8 @@ r.put('/settings', wrap(async (req, res) => {
     if (digits && !/^\d{8,15}$/.test(digits)) return bad(res, 'Enter the WhatsApp number with country code, digits only, for example 233241234567.');
     await put('academy_whatsapp', digits);
   }
+  if (b.payment_instructions !== undefined) { const t = String(b.payment_instructions).trim(); if (t.length > 1000) return bad(res, 'Payment instructions must be 1000 characters or fewer.'); await put('payment_instructions', t); }
+  if (b.academy_email !== undefined) { const t = String(b.academy_email).trim(); if (t && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t)) return bad(res, 'Enter a valid email address.'); await put('academy_email', t); }
   if (b.require_approval !== undefined) await put('require_approval', b.require_approval === true || b.require_approval === 'true' ? 'true' : 'false');
   if (b.sibling_discount_percent !== undefined) {
     const n = Number(b.sibling_discount_percent); if (!Number.isInteger(n) || n < 0 || n > 100) return bad(res, 'The sibling discount must be a whole number from 0 to 100.');
@@ -605,16 +607,19 @@ r.post('/invoices/:id/pay', wrap(async (req, res) => {
     if (i.status !== 'unpaid') throw new Error('Only unpaid invoices can be marked paid.');
     const p = (await c.query(`INSERT INTO payments (user_id,school_id,amount_cents,status,provider,note) VALUES ($1,$2,$3,'paid','manual',$4) RETURNING id`, [i.user_id, i.school_id, i.amount_cents, String(req.body.note || ('Invoice ' + i.period)).slice(0, 200)])).rows[0];
     await c.query("UPDATE invoices SET status='paid', paid_at=now(), payment_id=$1 WHERE id=$2", [p.id, id]);
+    const act = await c.query("UPDATE enrollments SET status='active' WHERE user_id=$1 AND school_id=$2 AND status='pending'", [i.user_id, i.school_id]);
+    i.activated = act.rowCount > 0;
     return i;
   }).catch(e => e);
   if (out instanceof Error) return bad(res, out.message, out.code === 404 ? 404 : 400);
-  await db.notify(await db.familyOf(out.user_id), 'payment', 'Payment received', `Invoice ${out.period}: thank you.`, 'student.html');
+  await db.notify(await db.familyOf(out.user_id), 'payment', out.activated ? 'Payment received. Your school is open!' : 'Payment received', out.activated ? 'Thank you. You can now use your school, classes and certificates.' : `Invoice ${out.period}: thank you.`, 'student.html');
   await db.audit(req.user.id, 'invoice.pay', 'invoice', id);
   res.json({ ok: true });
 }));
 r.post('/invoices/:id/void', wrap(async (req, res) => {
-  const n = (await q("UPDATE invoices SET status='void' WHERE id=$1 AND status='unpaid'", [intOr(req.params.id, 0)])).rowCount;
-  if (!n) return bad(res, 'Only unpaid invoices can be cancelled.');
+  const vi = (await q("UPDATE invoices SET status='void' WHERE id=$1 AND status='unpaid' RETURNING user_id, school_id", [intOr(req.params.id, 0)])).rows[0];
+  if (!vi) return bad(res, 'Only unpaid invoices can be cancelled.');
+  await q("UPDATE enrollments SET status='cancelled' WHERE user_id=$1 AND school_id=$2 AND status='pending'", [vi.user_id, vi.school_id]);
   await db.audit(req.user.id, 'invoice.void', 'invoice', req.params.id); res.json({ ok: true });
 }));
 

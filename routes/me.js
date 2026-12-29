@@ -59,7 +59,8 @@ async function studentSummary(uid) {
       WHERE NOT EXISTS (SELECT 1 FROM submissions s WHERE s.assignment_id=a.id AND s.user_id=$1) AND (a.due_at IS NULL OR a.due_at > now())`, [uid])).rows[0].n;
   const certs = (await q(`SELECT ce.code, ce.issued_at, co.title AS course FROM certificates ce JOIN courses co ON co.id=ce.course_id WHERE ce.user_id=$1 ORDER BY ce.issued_at DESC LIMIT 10`, [uid])).rows;
   const unpaid = (await q(`SELECT count(*)::int AS n FROM invoices WHERE user_id=$1 AND status='unpaid'`, [uid])).rows[0].n;
-  return { certificates: certs, unpaidInvoices: unpaid, schools: out, recent, quiz: { answered: quiz.answered, right: quiz.right, percentRight: quiz.answered ? Math.round(100 * quiz.right / quiz.answered) : null },
+  const pendingSchools = await db.pendingSchoolsOf(uid), payment = await db.paymentInfo();
+  return { pendingSchools, payment, certificates: certs, unpaidInvoices: unpaid, schools: out, recent, quiz: { answered: quiz.answered, right: quiz.right, percentRight: quiz.answered ? Math.round(100 * quiz.right / quiz.answered) : null },
            lessonsThisWeek: week, attendance, upcoming, notes, grades, pendingAssignments: pending };
 }
 async function announcementsFor(audience, schoolIds) {
@@ -137,7 +138,15 @@ r.post('/assignments/:id/submit', wrap(async (req, res) => {
   res.json({ ok: true, late: !!(a.due_at && new Date(a.due_at) < new Date()) });
 }));
 
-r.get('/config', wrap(async (req, res) => res.json(await settings())));
+r.get('/config', wrap(async (req, res) => res.json({ ...(await settings()), payment: await db.paymentInfo() })));
+r.post('/request-school', wrap(async (req, res) => {
+  if (req.user.role !== 'student') return res.status(403).json({ error: 'Only students can add a school.' });
+  let out;
+  try { out = await db.requestSchool(req.user.id, String(req.body.school_id || '')); } catch (e) { return res.status(400).json({ error: e.message }); }
+  const admins = (await q("SELECT id FROM users WHERE role='admin' AND status='active'")).rows.map(r => r.id);
+  await db.notify(admins, 'registration', 'Student waiting to pay', `${req.user.name} asked for ${out.school}.`, 'admin/index.html#invoices');
+  res.status(201).json({ request: out, payment: await db.paymentInfo() });
+}));
 
 r.studentSummary = studentSummary;
 module.exports = r;
