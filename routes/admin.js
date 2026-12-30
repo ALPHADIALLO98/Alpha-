@@ -413,7 +413,7 @@ r.delete('/announcements/:id', wrap(async (req, res) => {
 // ---------- parents, WhatsApp number, notes ----------
 r.get('/settings', wrap(async (req, res) => {
   const rows = (await q("SELECT key,value FROM settings")).rows;
-  res.json({ settings: Object.fromEntries(rows.map(x => [x.key, x.value])) });
+  res.json({ settings: Object.fromEntries(rows.map(x => [x.key, x.value])), payOnline: !!process.env.FLW_SECRET_KEY, payWebhook: !!process.env.FLW_SECRET_HASH });
 }));
 r.put('/settings', wrap(async (req, res) => {
   const b = req.body || {};
@@ -424,6 +424,13 @@ r.put('/settings', wrap(async (req, res) => {
     await put('academy_whatsapp', digits);
   }
   if (b.payment_instructions !== undefined) { const t = String(b.payment_instructions).trim(); if (t.length > 1000) return bad(res, 'Payment instructions must be 1000 characters or fewer.'); await put('payment_instructions', t); }
+  if (b.pay_rates !== undefined) {
+    const t = String(b.pay_rates).trim();
+    const parsed = db.parseRates(t);
+    const parts = t.split(/[,\n;]+/).map(x => x.trim()).filter(Boolean);
+    if (parts.length !== Object.keys(parsed).length) return bad(res, 'Write local prices like this: GHS=15.5, XOF=600  (3-letter currency code, then how many you get for 1 US dollar).');
+    await put('pay_rates', Object.entries(parsed).map(([k, v]) => k + '=' + v).join(', '));
+  }
   if (b.academy_email !== undefined) { const t = String(b.academy_email).trim(); if (t && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t)) return bad(res, 'Enter a valid email address.'); await put('academy_email', t); }
   if (b.require_approval !== undefined) await put('require_approval', b.require_approval === true || b.require_approval === 'true' ? 'true' : 'false');
   if (b.sibling_discount_percent !== undefined) {
@@ -601,18 +608,11 @@ r.post('/invoices/generate', wrap(async (req, res) => {
 }));
 r.post('/invoices/:id/pay', wrap(async (req, res) => {
   const id = intOr(req.params.id, 0);
-  const out = await tx(async (c) => {
-    const i = (await c.query("SELECT * FROM invoices WHERE id=$1 FOR UPDATE", [id])).rows[0];
-    if (!i) throw Object.assign(new Error('Invoice not found.'), { code: 404 });
-    if (i.status !== 'unpaid') throw new Error('Only unpaid invoices can be marked paid.');
-    const p = (await c.query(`INSERT INTO payments (user_id,school_id,amount_cents,status,provider,note) VALUES ($1,$2,$3,'paid','manual',$4) RETURNING id`, [i.user_id, i.school_id, i.amount_cents, String(req.body.note || ('Invoice ' + i.period)).slice(0, 200)])).rows[0];
-    await c.query("UPDATE invoices SET status='paid', paid_at=now(), payment_id=$1 WHERE id=$2", [p.id, id]);
-    const act = await c.query("UPDATE enrollments SET status='active' WHERE user_id=$1 AND school_id=$2 AND status='pending'", [i.user_id, i.school_id]);
-    i.activated = act.rowCount > 0;
-    return i;
-  }).catch(e => e);
-  if (out instanceof Error) return bad(res, out.message, out.code === 404 ? 404 : 400);
-  await db.notify(await db.familyOf(out.user_id), 'payment', out.activated ? 'Payment received. Your school is open!' : 'Payment received', out.activated ? 'Thank you. You can now use your school, classes and certificates.' : `Invoice ${out.period}: thank you.`, 'student.html');
+  const out = await db.settleInvoice(id, 'manual', null, String(req.body.note || '').slice(0, 200) || null);
+  if (out.missing) return bad(res, 'Invoice not found.', 404);
+  if (out.already) return bad(res, 'Only unpaid invoices can be marked paid.');
+  const i = out.invoice;
+  await db.notify(await db.familyOf(i.user_id), 'payment', out.activated ? 'Payment received. Your school is open!' : 'Payment received', out.activated ? 'Thank you. You can now use your school, classes and certificates.' : `Invoice ${i.period}: thank you.`, 'student.html');
   await db.audit(req.user.id, 'invoice.pay', 'invoice', id);
   res.json({ ok: true });
 }));
