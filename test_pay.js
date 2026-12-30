@@ -24,7 +24,7 @@ const pay = (tx_ref, status = 'successful', paid) => { const t = txs[tx_ref]; t.
 async function run() {
   const adm = (await call('POST', '/login', { email: 'admin@test.com', password: 'AdminPass123!' })).d.user.sessionToken;
   const mail = 'payer' + Date.now() + '@test.com';
-  const su = await call('POST', '/signup', { name: 'Payer One', email: mail, password: 'Passw0rd!!', enrollments: ['english'] });
+  const su = await call('POST', '/signup', { name: 'Payer One', email: mail, phone: '233241234567', password: 'Passw0rd!!', enrollments: ['english'] });
   const tok = (su.d.user || {}).sessionToken || (await call('POST', '/login', { email: mail, password: 'Passw0rd!!' })).d.user.sessionToken;
   const me = (await call('POST', '/me', {}, tok)).d.user;
   const pend = me.pendingSchools[0];
@@ -40,7 +40,7 @@ async function run() {
   ok((await call('POST', '/me', {}, tok)).d.user.payment.online === true, 'student payment info says online');
 
   // someone else cannot pay my invoice
-  const other = (await call('POST', '/signup', { name: 'Other', email: 'o' + Date.now() + '@test.com', password: 'Passw0rd!!', enrollments: ['french'] })).d.user.sessionToken;
+  const other = (await call('POST', '/signup', { name: 'Other', phone: '233241234568', email: 'o' + Date.now() + '@test.com', password: 'Passw0rd!!', enrollments: ['french'] })).d.user.sessionToken;
   ok((await call('POST', '/api/pay/checkout', { invoice_id: inv, currency: 'USD' }, other)).s === 403, 'another student cannot pay my invoice');
   ok((await call('POST', '/api/pay/checkout', { invoice_id: inv, currency: 'EUR' }, tok)).s === 400, 'unknown currency refused');
 

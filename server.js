@@ -75,12 +75,14 @@ const emailOk = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(e || ''));
 // ---- Accounts: signup (public signups are always students) ----
 app.post('/signup', wrap(async (req, res) => {
   const { name, email, password, enrollments } = req.body;
+  const phone = String(req.body.phone || '').replace(/[\s()+-]/g, '');
   if (!name || !email || !password) return res.status(400).json({ error: 'Name, email, and password are required.' });
   if (!emailOk(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
   if (String(password).length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  if (!/^\d{8,15}$/.test(phone)) return res.status(400).json({ error: 'Enter your WhatsApp number with the country code, digits only. Example: 233241234567' });
   try {
     const needApproval = (await db.setting('require_approval', 'false')) === 'true';
-    const user = await db.createUser({ name, email, password, role: 'student', status: needApproval ? 'pending' : 'active' });
+    const user = await db.createUser({ name, email, password, phone, role: 'student', status: needApproval ? 'pending' : 'active' });
     const wanted = [...new Set(Array.isArray(enrollments) ? enrollments.map(String) : [])].slice(0, 6);
     const requested = [];
     for (const sid of wanted) { try { requested.push(await db.requestSchool(user.id, sid)); } catch (e) { /* ignore unknown school ids */ } }

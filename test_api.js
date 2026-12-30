@@ -13,7 +13,7 @@ const t = async (name, fn) => { try { await fn(); passed++; console.log('ok  ', 
   await t('wrong password rejected', async () => assert.equal((await call('POST', '/login', { email: 'admin@test.com', password: 'nope-nope' })).s, 401));
   let admin;
   await t('admin login', async () => { const r = await call('POST', '/login', { email: 'ADMIN@test.com', password: 'AdminPass123!' }); assert.equal(r.s, 200); assert.equal(r.d.user.role, 'admin'); T = r.d.user.sessionToken; admin = r.d.user; });
-  await t('signup creates student', async () => { const r = await call('POST', '/signup', { name: 'Stu One', email: 'stu1@test.com', password: 'password1', role: 'admin' }, null); assert.equal(r.s, 200); assert.equal(r.d.user.role, 'student'); global.S1 = r.d.user; });
+  await t('signup creates student', async () => { const r = await call('POST', '/signup', { name: 'Stu One', email: 'stu1@test.com', phone: '233200000001', password: 'password1', role: 'admin' }, null); assert.equal(r.s, 200); assert.equal(r.d.user.role, 'student'); global.S1 = r.d.user; });
   await t('signup rejects bad email/short pw/duplicate', async () => {
     assert.equal((await call('POST', '/signup', { name: 'x', email: 'bad', password: 'password1' }, null)).s, 400);
     assert.equal((await call('POST', '/signup', { name: 'x', email: 'a@b.com', password: 'short' }, null)).s, 400);
@@ -316,16 +316,16 @@ const t = async (name, fn) => { try { await fn(); passed++; console.log('ok  ', 
   });
   await t('registration approval flow', async () => {
     await call('PUT', '/api/admin/settings', { require_approval: true });
-    const su = await call('POST', '/signup', { name: 'New Kid', email: 'newkid@test.com', password: 'password1' }, null); assert.equal(su.d.pending, true);
-    assert.equal((await call('POST', '/login', { email: 'newkid@test.com', password: 'password1' }, null)).s, 403);
+    const su = await call('POST', '/signup', { name: 'New Kid', email: 'newkid@test.com', phone: '233200000002', password: 'password1' }, null); assert.equal(su.d.pending, true);
+    assert.equal((await call('POST', '/login', { email: 'newkid@test.com', phone: '233200000002', password: 'password1' }, null)).s, 403);
     const p = (await call('GET', '/api/admin/pending')).d.users; assert.equal(p.length, 1);
     assert.equal((await call('POST', `/api/admin/users/${p[0].id}/approve`, {})).s, 200);
-    assert.equal((await call('POST', '/login', { email: 'newkid@test.com', password: 'password1' }, null)).s, 200);
-    await call('POST', '/signup', { name: 'Reject Me', email: 'rej@test.com', password: 'password1' }, null);
+    assert.equal((await call('POST', '/login', { email: 'newkid@test.com', phone: '233200000002', password: 'password1' }, null)).s, 200);
+    await call('POST', '/signup', { name: 'Reject Me', email: 'rej@test.com', phone: '233200089501', password: 'password1' }, null);
     const p2 = (await call('GET', '/api/admin/pending')).d.users; assert.equal((await call('POST', `/api/admin/users/${p2[0].id}/reject`, {})).s, 200);
     assert.equal((await call('GET', '/api/admin/pending')).d.users.length, 0);
     await call('PUT', '/api/admin/settings', { require_approval: false });
-    assert.equal((await call('POST', '/signup', { name: 'Open Kid', email: 'open@test.com', password: 'password1' }, null)).d.user.role, 'student');
+    assert.equal((await call('POST', '/signup', { name: 'Open Kid', email: 'open@test.com', phone: '233200069508', password: 'password1' }, null)).d.user.role, 'student');
   });
   await t('waiting list: add, full class blocks promote, promote when room', async () => {
     const w = await call('POST', `/api/admin/classes/${tk.id}/waitlist`, { user_id: OUT.id }); assert.equal(w.s, 201);
@@ -410,7 +410,7 @@ const t = async (name, fn) => { try { await fn(); passed++; console.log('ok  ', 
   // ---------- stage 6: pay to enrol, contact ----------
   let ns, nsTok;
   await t('signup with chosen schools creates PENDING enrolments and unpaid invoices (no free access)', async () => {
-    const su = await call('POST', '/signup', { name: 'Pay Later', email: 'paylater@test.com', password: 'password1', enrollments: ['french', 'arabic', 'nonsense'] }, null);
+    const su = await call('POST', '/signup', { name: 'Pay Later', email: 'paylater@test.com', phone: '233200015088', password: 'password1', enrollments: ['french', 'arabic', 'nonsense'] }, null);
     assert.equal(su.s, 200); ns = su.d.user; nsTok = ns.sessionToken;
     assert.deepEqual(ns.enrollments, [], 'nothing active yet');
     assert.deepEqual(ns.pendingSchools.map(x => x.school_id).sort(), ['arabic', 'french']);
@@ -458,6 +458,29 @@ const t = async (name, fn) => { try { await fn(); passed++; console.log('ok  ', 
     assert.equal(after.length, before + 1, 'bot did not notify, real message did'); assert.match(after[0].body, /French school/);
     for (let i = 0; i < 4; i++) await call('POST', '/api/contact', { name: 'Ama', email: 'ama@x.com', message: 'message number ' + i }, null);
     assert.equal((await call('POST', '/api/contact', { name: 'Ama', email: 'ama@x.com', message: 'one more please' }, null)).s, 429);
+  });
+
+  await t('signup needs a WhatsApp number and stores it', async () => {
+    assert.equal((await call('POST', '/signup', { name: 'No Phone', email: 'nophone@test.com', password: 'password1' }, null)).s, 400);
+    assert.equal((await call('POST', '/signup', { name: 'Bad Phone', email: 'badphone@test.com', phone: 'abc', password: 'password1' }, null)).s, 400);
+    const ok = await call('POST', '/signup', { name: 'Has Phone', email: 'hasphone@test.com', phone: '+233 24 123 4567', password: 'password1' }, null);
+    assert.equal(ok.s, 200);
+    const list = (await call('GET', '/api/admin/users?q=hasphone', null, AT)).d.users;
+    assert.equal(list[0].phone, '233241234567');
+  });
+  await t('admin can delete a clean account, but not one with money history', async () => {
+    const clean = (await call('GET', '/api/admin/users?q=hasphone', null, AT)).d.users[0];
+    assert.equal((await call('DELETE', '/api/admin/users/' + clean.id, null, AT)).s, 200);
+    assert.equal((await call('GET', '/api/admin/users?q=hasphone', null, AT)).d.users.length, 0);
+    const paid = (await call('GET', '/api/admin/users?q=paylater', null, AT)).d.users[0];
+    const invs = (await call('GET', '/api/admin/invoices?status=unpaid&limit=200', null, AT)).d.invoices.filter(i => i.user_id === paid.id);
+    assert.ok(invs.length, 'has an invoice');
+    assert.equal((await call('POST', '/api/admin/invoices/' + invs[0].id + '/pay', {}, AT)).s, 200);
+    const blocked = await call('DELETE', '/api/admin/users/' + paid.id, null, AT);
+    assert.equal(blocked.s, 400); assert.match(blocked.d.error, /Suspend/);
+    const me = (await call('POST', '/me', {}, AT)).d.user;
+    assert.equal((await call('DELETE', '/api/admin/users/' + me.id, null, AT)).s, 400, 'cannot delete yourself');
+    assert.equal((await call('DELETE', '/api/admin/users/999999', null, AT)).s, 404);
   });
 
   console.log(`\n${passed} passed`);
