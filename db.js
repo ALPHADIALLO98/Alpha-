@@ -86,8 +86,34 @@ async function requestSchool(userId, schoolId) {
   const inv = (await q("SELECT id, amount_cents, due_on FROM invoices WHERE user_id=$1 AND school_id=$2 AND period=$3", [userId, schoolId, period])).rows[0];
   return { school_id: sc.id, school: sc.name, invoice_id: inv.id, amount_cents: inv.amount_cents, due_on: inv.due_on };
 }
+// Marks an unpaid invoice as paid, records the payment, opens a pending school.
+// Safe to call twice: the second call changes nothing and returns {already:true}.
+async function settleInvoice(invoiceId, provider, providerRef, note, currency = 'usd') {
+  const c = await pool.connect();
+  try {
+    await c.query('BEGIN');
+    const i = (await c.query('SELECT * FROM invoices WHERE id=$1 FOR UPDATE', [invoiceId])).rows[0];
+    if (!i) { await c.query('ROLLBACK'); return { missing: true }; }
+    if (i.status !== 'unpaid') { await c.query('ROLLBACK'); return { already: true, status: i.status, invoice: i }; }
+    const p = (await c.query(`INSERT INTO payments (user_id,school_id,amount_cents,currency,status,provider,provider_ref,note) VALUES ($1,$2,$3,$4,'paid',$5,$6,$7) RETURNING id`,
+      [i.user_id, i.school_id, i.amount_cents, currency, provider, providerRef || null, String(note || ('Invoice ' + i.period)).slice(0, 200)])).rows[0];
+    await c.query("UPDATE invoices SET status='paid', paid_at=now(), payment_id=$1 WHERE id=$2", [p.id, invoiceId]);
+    const act = await c.query("UPDATE enrollments SET status='active' WHERE user_id=$1 AND school_id=$2 AND status='pending'", [i.user_id, i.school_id]);
+    await c.query('COMMIT');
+    return { ok: true, activated: act.rowCount > 0, invoice: i };
+  } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; } finally { c.release(); }
+}
+// "GHS=15.5, XOF=600" -> { GHS: 15.5, XOF: 600 }
+function parseRates(text) {
+  const out = {};
+  String(text || '').split(/[,\n;]+/).map(x => x.trim()).filter(Boolean).forEach(part => {
+    const m = part.match(/^([A-Za-z]{3})\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)$/);
+    if (m && Number(m[2]) > 0 && m[1].toUpperCase() !== 'USD') out[m[1].toUpperCase()] = Number(m[2]);
+  });
+  return out;
+}
 async function paymentInfo() {
-  return { instructions: await setting('payment_instructions', ''), whatsapp: await setting('academy_whatsapp', ''), email: await setting('academy_email', '') };
+  return { online: !!process.env.FLW_SECRET_KEY, rates: parseRates(await setting('pay_rates', '')), instructions: await setting('payment_instructions', ''), whatsapp: await setting('academy_whatsapp', ''), email: await setting('academy_email', '') };
 }
 async function pendingSchoolsOf(userId) {
   return (await q(`SELECT e.school_id, s.name AS school, i.id AS invoice_id, i.amount_cents, i.due_on, i.status AS invoice_status
@@ -132,4 +158,4 @@ async function ensureAdmin() {
 }
 
 module.exports = { pool, q, migrate, hashPassword, checkPassword, createSession, userByToken, destroySession,
-  destroyUserSessions, getUserByEmail, createUser, verifyLogin, addEnrollment, requestSchool, paymentInfo, pendingSchoolsOf, enrollmentsOf, toPublicUser, audit, ensureAdmin, norm, notify, parentIds, familyOf, setting };
+  destroyUserSessions, getUserByEmail, createUser, verifyLogin, addEnrollment, requestSchool, settleInvoice, parseRates, paymentInfo, pendingSchoolsOf, enrollmentsOf, toPublicUser, audit, ensureAdmin, norm, notify, parentIds, familyOf, setting };

@@ -148,6 +148,7 @@ app.use('/api/teacher', require('./routes/teacher'));
 app.use('/api/messages', require('./routes/messages'));
 app.use('/api', require('./routes/public'));
 app.use('/api/records', require('./routes/records'));
+app.use('/api/pay', require('./routes/pay'));
 app.get('/health', (req, res) => res.json({ ok: true }));
 
 // ---- Create a Checkout Session for one school ----

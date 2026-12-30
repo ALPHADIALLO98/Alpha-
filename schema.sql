@@ -304,3 +304,17 @@ UPDATE class_sessions SET join_url = 'https://meet.jit.si/ALA-' || substr(md5(ra
 INSERT INTO schools (id, name, monthly_price_cents) VALUES
  ('english','English Language',1900),('french','French Language',1900),('arabic','Arabic & Islamic Studies',1900),('it','IT School',1900)
 ON CONFLICT (id) DO NOTHING;
+
+-- Stage 7: online payments (Flutterwave): every checkout attempt is recorded
+CREATE TABLE IF NOT EXISTS pay_attempts (
+  tx_ref      TEXT PRIMARY KEY,
+  invoice_id  INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  currency    TEXT NOT NULL,
+  amount      NUMERIC(14,2) NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'started' CHECK (status IN ('started','paid','failed')),
+  provider_id TEXT,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS pay_attempts_invoice_idx ON pay_attempts (invoice_id);
+INSERT INTO settings (key, value) VALUES ('pay_rates', '') ON CONFLICT (key) DO NOTHING;
