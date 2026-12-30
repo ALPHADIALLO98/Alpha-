@@ -97,6 +97,27 @@ async function lastAdminGuard(id, newRole, newStatus) {
   }
   return null;
 }
+// Permanent delete. Only for accounts with no money or teaching history; otherwise suspend instead.
+r.delete('/users/:id', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0);
+  const u = (await q('SELECT id, name, role, status FROM users WHERE id=$1', [id])).rows[0];
+  if (!u) return bad(res, 'User not found.', 404);
+  if (id === req.user.id) return bad(res, 'You cannot delete your own account.');
+  if (u.role === 'admin' && u.status === 'active' && (await q("SELECT count(*)::int AS n FROM users WHERE role='admin' AND status='active'")).rows[0].n <= 1) return bad(res, 'This is the last administrator. Create another one first.');
+  const used = (await q(`SELECT
+      (SELECT count(*) FROM payments WHERE user_id=$1 AND status='paid')::int AS pays,
+      (SELECT count(*) FROM invoices WHERE user_id=$1 AND status='paid')::int AS invs,
+      (SELECT count(*) FROM payroll_payments WHERE teacher_id=$1)::int AS payroll,
+      (SELECT count(*) FROM certificates WHERE user_id=$1)::int AS certs,
+      (SELECT count(*) FROM classes WHERE teacher_id=$1)::int AS classes`, [id])).rows[0];
+  if (used.pays || used.invs || used.payroll || used.certs || used.classes) {
+    return bad(res, u.role === 'teacher' && used.classes ? 'This teacher still has classes. Give the classes to another teacher first, then suspend the account (suspending keeps the history and pay records).'
+      : 'This person has payments, pay records or certificates, so deleting would erase the academy records. Use Suspend instead: they can no longer sign in, and the records stay.');
+  }
+  await q('DELETE FROM users WHERE id=$1', [id]);
+  await db.audit(req.user.id, 'user.delete', 'user', id, { name: u.name, role: u.role });
+  res.json({ ok: true });
+}));
 r.patch('/users/:id', wrap(async (req, res) => {
   const id = intOr(req.params.id, 0); const b = req.body; const sets = [], v = [];
   const cur = (await q('SELECT * FROM users WHERE id=$1', [id])).rows[0];
