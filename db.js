@@ -1,5 +1,6 @@
 // Alpha Learning Academy: Postgres data layer.
 // Set DATABASE_URL (Render gives you this when you create a PostgreSQL database).
+const perms = require('./perms');
 const { Pool } = require('pg');
 const fs = require('fs');
 const path = require('path');
@@ -53,11 +54,12 @@ async function getUserByEmail(email) { return (await q('SELECT * FROM users WHER
 async function enrollmentsOf(userId) {
   return (await q("SELECT school_id FROM enrollments WHERE user_id=$1 AND status='active' ORDER BY school_id", [userId])).rows.map(r => r.school_id);
 }
-async function createUser({ name, email, password, role = 'student', phone = null, mustChange = false, status = 'active' }) {
+async function createUser({ name, email, password, role = 'student', phone = null, mustChange = false, status = 'active', adminLevel = null }) {
   if (await getUserByEmail(email)) throw new Error('An account with that email already exists.');
-  const r = await q(`INSERT INTO users (name,email,password_hash,role,phone,must_change_password,status)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-    [String(name).trim(), norm(email), hashPassword(password), role, phone, mustChange, status]);
+  const level = role === 'admin' ? (adminLevel || 'full') : null;
+  const r = await q(`INSERT INTO users (name,email,password_hash,role,phone,must_change_password,status,admin_level)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+    [String(name).trim(), norm(email), hashPassword(password), role, phone, mustChange, status, level]);
   return r.rows[0];
 }
 async function verifyLogin(email, password) {
@@ -122,7 +124,8 @@ async function pendingSchoolsOf(userId) {
       WHERE e.user_id=$1 AND e.status='pending' ORDER BY e.school_id`, [userId])).rows;
 }
 async function toPublicUser(u, token) {
-  return { id: u.id, name: u.name, email: u.email, role: u.role,
+  return { id: u.id, name: u.name, email: u.email, role: u.role, phone: u.phone || null,
+           adminLevel: u.role === 'admin' ? (u.admin_level || 'full') : null, perms: u.role === 'admin' ? perms.permsOf(u.admin_level || 'full') : null,
            enrollments: await enrollmentsOf(u.id), pendingSchools: await pendingSchoolsOf(u.id), payment: await paymentInfo(), mustChangePassword: u.must_change_password,
            sessionToken: token };
 }
@@ -152,8 +155,8 @@ async function ensureAdmin() {
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) return 'no-admin-configured';
   if (ADMIN_PASSWORD.length < 10) throw new Error('ADMIN_PASSWORD must be at least 10 characters.');
   const ex = await getUserByEmail(ADMIN_EMAIL);
-  if (ex) await q("UPDATE users SET role='admin' WHERE id=$1", [ex.id]);
-  else await createUser({ name: 'Administrator', email: ADMIN_EMAIL, password: ADMIN_PASSWORD, role: 'admin' });
+  if (ex) await q("UPDATE users SET role='admin', admin_level='owner' WHERE id=$1", [ex.id]);
+  else await createUser({ name: 'Administrator', email: ADMIN_EMAIL, password: ADMIN_PASSWORD, role: 'admin', adminLevel: 'owner' });
   return 'created';
 }
 

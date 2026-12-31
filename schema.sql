@@ -318,3 +318,18 @@ CREATE TABLE IF NOT EXISTS pay_attempts (
 );
 CREATE INDEX IF NOT EXISTS pay_attempts_invoice_idx ON pay_attempts (invoice_id);
 INSERT INTO settings (key, value) VALUES ('pay_rates', '') ON CONFLICT (key) DO NOTHING;
+
+-- Stage 8: administrator levels (one owner, hired admins with presets)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS admin_level TEXT;
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname='users_admin_level_check') THEN
+    ALTER TABLE users DROP CONSTRAINT users_admin_level_check;
+  END IF;
+  ALTER TABLE users ADD CONSTRAINT users_admin_level_check CHECK (admin_level IS NULL OR admin_level IN ('owner','full','finance','academic','support'));
+END $$;
+UPDATE users SET admin_level='owner'
+  WHERE role='admin' AND admin_level IS NULL
+    AND id=(SELECT min(id) FROM users WHERE role='admin')
+    AND NOT EXISTS (SELECT 1 FROM users WHERE admin_level='owner');
+UPDATE users SET admin_level='full' WHERE role='admin' AND admin_level IS NULL;
+UPDATE users SET admin_level=NULL WHERE role<>'admin' AND admin_level IS NOT NULL;

@@ -483,5 +483,72 @@ const t = async (name, fn) => { try { await fn(); passed++; console.log('ok  ', 
     assert.equal((await call('DELETE', '/api/admin/users/999999', null, AT)).s, 404);
   });
 
+  await t('administrator levels: owner, hired admins and presets', async () => {
+    const owner = (await call('POST', '/me', {}, AT)).d.user;
+    assert.equal(owner.adminLevel, 'owner'); assert.equal(owner.perms.finance, 'w');
+    const mk = async (level, email) => {
+      const r = await call('POST', '/api/admin/team', { name: 'Hired ' + level, email, level }, AT);
+      assert.equal(r.s, 201, level + ' created: ' + JSON.stringify(r.d)); assert.ok(r.d.temporaryPassword);
+      const lg = await call('POST', '/login', { email, password: r.d.temporaryPassword }, null);
+      assert.equal(lg.s, 200); return { id: r.d.admin.id, tok: lg.d.user.sessionToken, me: lg.d.user };
+    };
+    const fin = await mk('finance', 'fin@test.com'), aca = await mk('academic', 'aca@test.com'), sup = await mk('support', 'sup@test.com'), full = await mk('full', 'full@test.com');
+    assert.equal(fin.me.adminLevel, 'finance'); assert.equal(fin.me.perms.teaching, 'r');
+    // finance: can use money pages, cannot change classes or read the activity log or change settings
+    assert.equal((await call('GET', '/api/admin/invoices', null, fin.tok)).s, 200);
+    assert.equal((await call('GET', '/api/admin/classes', null, fin.tok)).s, 200, 'finance may look at classes');
+    assert.equal((await call('POST', '/api/admin/classes', { title: 'x' }, fin.tok)).s, 403);
+    assert.equal((await call('GET', '/api/admin/audit', null, fin.tok)).s, 403);
+    assert.equal((await call('PUT', '/api/admin/settings', { academy_whatsapp: '233200000000' }, fin.tok)).s, 403);
+    assert.equal((await call('GET', '/api/admin/settings', null, fin.tok)).s, 200);
+    // academic: no money
+    assert.equal((await call('GET', '/api/admin/invoices', null, aca.tok)).s, 403);
+    assert.equal((await call('GET', '/api/admin/payroll', null, aca.tok)).s, 403);
+    assert.equal((await call('GET', '/api/admin/courses', null, aca.tok)).s, 200);
+    // support: read-only people, may handle approvals/announcements
+    assert.equal((await call('GET', '/api/admin/users', null, sup.tok)).s, 200);
+    assert.equal((await call('PATCH', '/api/admin/users/' + fin.id, { name: 'X' }, sup.tok)).s, 403);
+    assert.equal((await call('GET', '/api/admin/pending', null, sup.tok)).s, 200);
+    // nobody but the owner manages administrators, and nobody touches the owner
+    for (const who of [fin, aca, sup, full]) {
+      assert.equal((await call('POST', '/api/admin/team', { name: 'Z', email: 'z' + who.id + '@test.com', level: 'full' }, who.tok)).s, 403);
+      assert.equal((await call('PATCH', '/api/admin/team/' + owner.id, { level: 'support' }, who.tok)).s, 403);
+    }
+    assert.equal((await call('PATCH', '/api/admin/users/' + owner.id, { status: 'suspended' }, full.tok)).s, 403, 'full admin cannot suspend the owner');
+    assert.equal((await call('PATCH', '/api/admin/users/' + owner.id, { name: 'Hacked' }, full.tok)).s, 403);
+    assert.equal((await call('DELETE', '/api/admin/users/' + owner.id, null, full.tok)).s, 403);
+    assert.equal((await call('POST', '/api/admin/users/' + owner.id + '/reset-password', {}, full.tok)).s, 403);
+    assert.equal((await call('PATCH', '/api/admin/users/' + sup.id, { status: 'suspended' }, full.tok)).s, 403, 'full admin cannot suspend another admin');
+    assert.equal((await call('POST', '/api/admin/users', { name: 'Sneaky', email: 'sneaky@test.com', role: 'admin' }, full.tok)).s, 403);
+    assert.equal((await call('POST', '/api/admin/users', { name: 'Sneaky', email: 'sneaky@test.com', role: 'admin' }, AT)).s, 403, 'even the owner adds admins from Team');
+    // owner cannot be removed or suspended, not even by the owner
+    assert.equal((await call('DELETE', '/api/admin/team/' + owner.id, null, AT)).s, 403);
+    assert.equal((await call('PATCH', '/api/admin/team/' + owner.id, { status: 'suspended' }, AT)).s, 403);
+    // owner manages the hired
+    const team = (await call('GET', '/api/admin/team', null, fin.tok)).d;
+    assert.equal(team.me.level, 'finance'); assert.ok(team.admins.some(a => a.admin_level === 'owner'));
+    assert.equal((await call('PATCH', '/api/admin/team/' + sup.id, { level: 'academic' }, AT)).s, 200);
+    assert.equal((await call('GET', '/api/admin/invoices', null, sup.tok)).s, 403, 'new level applies at once');
+    assert.equal((await call('GET', '/api/admin/courses', null, sup.tok)).s, 200);
+    assert.equal((await call('PATCH', '/api/admin/team/' + sup.id, { level: 'owner' }, AT)).s, 400, 'owner level cannot be handed out');
+    assert.equal((await call('PATCH', '/api/admin/team/' + aca.id, { status: 'suspended' }, AT)).s, 200);
+    assert.equal((await call('GET', '/api/admin/courses', null, aca.tok)).s, 401, 'suspended admin is signed out');
+    assert.equal((await call('POST', '/login', { email: 'aca@test.com', password: 'whatever12345' }, null)).s === 200, false);
+    assert.equal((await call('POST', '/api/admin/team/' + fin.id + '/reset-password', {}, AT)).s, 200);
+    assert.equal((await call('DELETE', '/api/admin/team/' + full.id, null, AT)).s, 200);
+    assert.equal((await call('GET', '/api/admin/team', null, AT)).d.admins.some(a => a.email === 'full@test.com'), false);
+  });
+  await t('attention centre shows only what the level may see', async () => {
+    const a = (await call('GET', '/api/admin/attention', null, AT)).d;
+    assert.equal(a.level, 'owner');
+    for (const k of ['registrations', 'unpaid', 'hoursToConfirm', 'unmarked', 'atRisk', 'contacts']) assert.equal(typeof a.counts[k], 'number', k);
+    assert.ok(Array.isArray(a.items.unpaid) && Array.isArray(a.items.unmarked) && Array.isArray(a.items.atRisk));
+    const lg = await call('POST', '/login', { email: 'sup@test.com', password: 'x' }, null); // support admin was changed above; use a fresh one
+    const r = await call('POST', '/api/admin/team', { name: 'Sup Two', email: 'sup2@test.com', level: 'support' }, AT);
+    const tok = (await call('POST', '/login', { email: 'sup2@test.com', password: r.d.temporaryPassword }, null)).d.user.sessionToken;
+    const s = (await call('GET', '/api/admin/attention', null, tok)).d;
+    assert.equal(s.level, 'support'); assert.equal(s.items.unpaid, undefined, 'no money for support'); assert.equal(typeof s.counts.registrations, 'number');
+  });
+
   console.log(`\n${passed} passed`);
 })();
