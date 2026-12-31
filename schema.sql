@@ -333,3 +333,110 @@ UPDATE users SET admin_level='owner'
     AND NOT EXISTS (SELECT 1 FROM users WHERE admin_level='owner');
 UPDATE users SET admin_level='full' WHERE role='admin' AND admin_level IS NULL;
 UPDATE users SET admin_level=NULL WHERE role<>'admin' AND admin_level IS NOT NULL;
+
+-- ---- Stage 11: "Teach with us" applications ----
+CREATE TABLE IF NOT EXISTS teacher_applications (
+  id            SERIAL PRIMARY KEY,
+  name          TEXT NOT NULL,
+  email         TEXT NOT NULL,
+  phone         TEXT,
+  country       TEXT,
+  schools       TEXT[] NOT NULL DEFAULT '{}',
+  languages     TEXT,
+  experience    TEXT,
+  qualifications TEXT,
+  availability  TEXT,
+  intro         TEXT,
+  cv_link       TEXT,
+  status        TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','shortlisted','interview','rejected','hired')),
+  notes         TEXT,
+  reviewed_by   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_at   TIMESTAMPTZ,
+  user_id       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS teacher_apps_status_idx ON teacher_applications(status, created_at DESC);
+
+-- ---- Stage 12: staff shifts, timesheets, no-show alerts ----
+ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
+ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS noshow_alerted_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS shifts (
+  id          SERIAL PRIMARY KEY,
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title       TEXT NOT NULL,
+  starts_at   TIMESTAMPTZ NOT NULL,
+  ends_at     TIMESTAMPTZ NOT NULL,
+  notes       TEXT,
+  status      TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled','cancelled')),
+  clock_in    TIMESTAMPTZ,
+  clock_out   TIMESTAMPTZ,
+  approved_at TIMESTAMPTZ,
+  approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  approved_minutes INTEGER,
+  noshow_alerted_at TIMESTAMPTZ,
+  created_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (ends_at > starts_at)
+);
+CREATE INDEX IF NOT EXISTS shifts_user_idx ON shifts(user_id, starts_at);
+CREATE INDEX IF NOT EXISTS shifts_time_idx ON shifts(starts_at);
+
+-- ---- Stage 13: staff tasks ----
+CREATE TABLE IF NOT EXISTS tasks (
+  id          SERIAL PRIMARY KEY,
+  title       TEXT NOT NULL,
+  details     TEXT,
+  assignee_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  priority    TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low','normal','high')),
+  status      TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_progress','done')),
+  due_at      TIMESTAMPTZ,
+  done_at     TIMESTAMPTZ,
+  done_note   TEXT,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS tasks_assignee_idx ON tasks(assignee_id, status, due_at);
+
+-- ---- Stage 14: quality audits ----
+CREATE TABLE IF NOT EXISTS quality_criteria (
+  id         SERIAL PRIMARY KEY,
+  label      TEXT NOT NULL,
+  active     BOOLEAN NOT NULL DEFAULT TRUE,
+  sort       INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO quality_criteria (label, sort)
+SELECT x.label, x.sort FROM (VALUES
+  ('Started and ended on time', 1), ('Clear lesson plan and objectives', 2), ('Students were engaged and spoke or answered', 3),
+  ('Clear explanations and good examples', 4), ('Professional manner and respectful tone', 5), ('Good use of time and materials', 6)
+) AS x(label, sort) WHERE NOT EXISTS (SELECT 1 FROM quality_criteria);
+CREATE TABLE IF NOT EXISTS quality_audits (
+  id          SERIAL PRIMARY KEY,
+  teacher_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  session_id  INTEGER REFERENCES class_sessions(id) ON DELETE SET NULL,
+  audited_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  scores      JSONB NOT NULL,
+  score_pct   INTEGER NOT NULL CHECK (score_pct BETWEEN 0 AND 100),
+  comments    TEXT,
+  task_id     INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS quality_audits_teacher_idx ON quality_audits(teacher_id, created_at DESC);
+
+-- ---- Stage 15: class recordings ----
+ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS recording_url TEXT;
+ALTER TABLE class_sessions ADD COLUMN IF NOT EXISTS recording_added_at TIMESTAMPTZ;
+
+-- ---- Stage 16: website editor (banner, public team) ----
+INSERT INTO settings (key, value) VALUES ('site_banner_on', '0') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('site_banner_text', '') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('site_banner_link', '') ON CONFLICT (key) DO NOTHING;
+CREATE TABLE IF NOT EXISTS site_team (
+  id         SERIAL PRIMARY KEY,
+  name       TEXT NOT NULL,
+  title      TEXT,
+  bio        TEXT,
+  school_id  TEXT,
+  visible    BOOLEAN NOT NULL DEFAULT TRUE,
+  sort       INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

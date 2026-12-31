@@ -340,7 +340,7 @@ const t = async (name, fn) => { try { await fn(); passed++; console.log('ok  ', 
     assert.equal((await call('GET', `/api/admin/classes/${tk.id}/waitlist`)).d.waitlist.length, 0);
   });
   await t('teacher timetable clash is refused', async () => {
-    const when = new Date(Date.now() + 20 * 86400000).toISOString();
+    const dn = new Date(), when = new Date(Date.UTC(dn.getUTCFullYear(), dn.getUTCMonth() + 2, 10, 10)).toISOString(); // two months ahead so it never shares a pay period with the other test classes
     const a = await call('POST', `/api/admin/classes/${tk.id}/sessions`, { topic: 'Clash A', starts_at: when, duration_min: 60 });
     assert.equal(a.s, 201, JSON.stringify(a.d));
     const b = await call('POST', `/api/admin/classes/${tk.id}/sessions`, { topic: 'Clash B', starts_at: new Date(Date.parse(when) + 30 * 60000).toISOString(), duration_min: 60 });
@@ -548,6 +548,187 @@ const t = async (name, fn) => { try { await fn(); passed++; console.log('ok  ', 
     const tok = (await call('POST', '/login', { email: 'sup2@test.com', password: r.d.temporaryPassword }, null)).d.user.sessionToken;
     const s = (await call('GET', '/api/admin/attention', null, tok)).d;
     assert.equal(s.level, 'support'); assert.equal(s.items.unpaid, undefined, 'no money for support'); assert.equal(typeof s.counts.registrations, 'number');
+  });
+
+  await t('teacher overview: week, grading queue, quiet students, hours', async () => {
+    const o = await call('GET', '/api/teacher/overview', null, tTok); assert.equal(o.s, 200);
+    for (const k of ['week', 'unmarked', 'toGrade', 'quiet']) assert.ok(Array.isArray(o.d[k]), k);
+    assert.equal(typeof o.d.stats.students, 'number'); assert.equal(typeof o.d.hours.confirmed_min, 'number'); assert.ok(o.d.hours.prev && o.d.hours.prev.period);
+    assert.equal((await call('GET', '/api/teacher/overview', null, AT)).s, 403, 'admins are not teachers');
+  });
+
+  await t('student dashboard has a streak and 7-day activity', async () => {
+    const d = await call('GET', '/api/me/dashboard', null, global.S2); assert.equal(d.s, 200);
+    assert.equal(typeof d.d.streak, 'number'); assert.equal(d.d.activity.length, 7); assert.ok(d.d.activity.every(x => /^\d{4}-\d{2}-\d{2}$/.test(x.day) && typeof x.n === 'number'));
+  });
+
+  await t('teach with us: apply, review, hire', async () => {
+    const ok = { name: 'Ama Mensah', email: 'ama@test.com', phone: '233241112222', country: 'Ghana', schools: ['english', 'french'], experience: 'Five years teaching English to adults online.', availability: 'Evenings' };
+    assert.equal((await call('POST', '/api/teach-apply', { ...ok, name: '' }, null)).s, 400);
+    assert.equal((await call('POST', '/api/teach-apply', { ...ok, email: 'nope' }, null)).s, 400);
+    assert.equal((await call('POST', '/api/teach-apply', { ...ok, schools: [] }, null)).s, 400);
+    assert.equal((await call('POST', '/api/teach-apply', { ...ok, phone: '12' }, null)).s, 400);
+    assert.equal((await call('POST', '/api/teach-apply', { ...ok, cv_link: 'javascript:alert(1)' }, null)).s, 400);
+    assert.equal((await call('POST', '/api/teach-apply', ok, null)).s, 200);
+    assert.equal((await call('POST', '/api/teach-apply', ok, null)).s, 200); // repeat: same answer, no second row
+    let l = (await call('GET', '/api/admin/applications')).d; assert.equal(l.applications.filter(a => a.email === 'ama@test.com').length, 1);
+    const app = l.applications.find(a => a.email === 'ama@test.com'); assert.equal(app.status, 'new');
+    assert.equal((await call('GET', '/api/admin/applications', null, tTok)).s, 403, 'teachers cannot see applications');
+    assert.equal((await call('GET', '/api/admin/applications', null, null)).s, 401);
+    assert.ok((await call('GET', '/api/admin/attention')).d.counts.applications >= 1);
+    assert.equal((await call('PATCH', '/api/admin/applications/' + app.id, { status: 'hired' })).s, 400, 'hire only through the hire route');
+    assert.equal((await call('PATCH', '/api/admin/applications/' + app.id, { status: 'shortlisted', notes: 'Good CV' })).s, 200);
+    const h = await call('POST', `/api/admin/applications/${app.id}/hire`, {}); assert.equal(h.s, 201); assert.ok(h.d.temporaryPassword.length >= 12); assert.equal(h.d.user.role, 'teacher'); assert.ok(!h.d.user.password_hash);
+    const lg = await call('POST', '/login', { email: 'ama@test.com', password: h.d.temporaryPassword }, null); assert.equal(lg.s, 200); assert.equal(lg.d.user.role, 'teacher'); assert.equal(lg.d.user.mustChangePassword, true);
+    assert.equal((await call('POST', `/api/admin/applications/${app.id}/hire`, {})).s, 400, 'no second hire');
+    assert.equal((await call('DELETE', '/api/admin/applications/' + app.id)).s, 400, 'only rejected ones can be deleted');
+    // existing email cannot be hired twice
+    await call('POST', '/api/teach-apply', { ...ok, name: 'Ama Again' }, null);
+    const a2 = (await call('GET', '/api/admin/applications?status=new')).d.applications.find(a => a.email === 'ama@test.com');
+    assert.equal((await call('POST', `/api/admin/applications/${a2.id}/hire`, {})).s, 409);
+    assert.equal((await call('PATCH', '/api/admin/applications/' + a2.id, { status: 'rejected' })).s, 200);
+    assert.equal((await call('DELETE', '/api/admin/applications/' + a2.id)).s, 200);
+  });
+
+  await t('shifts, clock in/out, timesheets and no-show alerts', async () => {
+    const H = 3600000, now = Date.now(), at = (ms) => new Date(now + ms).toISOString();
+    assert.equal((await call('POST', '/api/admin/shifts', { user_id: teacher.id, title: '', starts_at: at(H), ends_at: at(2 * H) })).s, 400);
+    assert.equal((await call('POST', '/api/admin/shifts', { user_id: teacher.id, title: 'Desk', starts_at: at(2 * H), ends_at: at(H) })).s, 400, 'ends before start');
+    assert.equal((await call('POST', '/api/admin/shifts', { user_id: stu2.id, title: 'Desk', starts_at: at(H), ends_at: at(2 * H) })).s, 400, 'students cannot be rostered');
+    const mk = await call('POST', '/api/admin/shifts', { user_id: teacher.id, title: 'Support desk', starts_at: at(-30 * 60000), ends_at: at(H), repeat_weeks: 1 });
+    assert.equal(mk.s, 201); assert.equal(mk.d.shifts.length, 2);
+    assert.equal((await call('POST', '/api/admin/shifts', { user_id: teacher.id, title: 'Clash', starts_at: at(0), ends_at: at(H) })).s, 409, 'overlap refused');
+    const cur = mk.d.shifts[0], later = mk.d.shifts[1];
+    // no-show: shift began 30 min ago, nobody clocked in
+    const a1 = (await call('GET', '/api/admin/attention')).d; assert.ok(a1.items.noShows.shifts.some(x => x.id === cur.id), 'shift shows as no-show'); assert.ok(a1.counts.noShows >= 1);
+    const notes = (await call('GET', '/api/messages/notifications', null, tTok)).d.notifications; assert.ok(notes.some(n => n.kind === 'noshow'), 'teacher was told once');
+    // staff side
+    assert.equal((await call('GET', '/api/staff/shifts', null, global.S2)).s, 403, 'students are not staff');
+    assert.equal((await call('POST', `/api/staff/shifts/${later.id}/clock-in`, {}, tTok)).s, 400, 'too early for next week');
+    assert.equal((await call('POST', `/api/staff/shifts/${cur.id}/clock-out`, {}, tTok)).s, 400, 'clock in first');
+    assert.equal((await call('POST', `/api/staff/shifts/${cur.id}/clock-in`, {}, tTok)).s, 200);
+    assert.equal((await call('POST', `/api/staff/shifts/${cur.id}/clock-in`, {}, tTok)).s, 400, 'only once');
+    assert.equal((await call('GET', '/api/admin/attention')).d.items.noShows.shifts.some(x => x.id === cur.id), false, 'clocked in: no longer a no-show');
+    assert.equal((await call('PATCH', '/api/admin/shifts/' + cur.id, { title: 'x' })).s, 400, 'clocked shifts are locked');
+    assert.equal((await call('DELETE', '/api/admin/shifts/' + cur.id)).s, 400);
+    const ts0 = (await call('GET', '/api/admin/timesheets?status=pending')).d; assert.ok(ts0.timesheets.some(x => x.id === cur.id));
+    assert.equal((await call('POST', `/api/admin/timesheets/${cur.id}/approve`, {})).s, 400, 'cannot approve before clock-out');
+    assert.equal((await call('POST', `/api/staff/shifts/${cur.id}/clock-out`, {}, tTok)).s, 200);
+    assert.equal((await call('POST', `/api/admin/timesheets/${cur.id}/approve`, { minutes: 5000 })).s, 400);
+    const ap = await call('POST', `/api/admin/timesheets/${cur.id}/approve`, { minutes: 45 }); assert.equal(ap.s, 200); assert.equal(ap.d.shift.approved_minutes, 45);
+    assert.equal((await call('POST', `/api/admin/timesheets/${cur.id}/approve`, {})).s, 400, 'only once');
+    // levels: academic may roster but not approve timesheets; support can do neither
+    const r2 = await call('POST', '/api/admin/team', { name: 'Acad Two', email: 'acad2@test.com', level: 'academic' }, AT);
+    const aTok = (await call('POST', '/login', { email: 'acad2@test.com', password: r2.d.temporaryPassword }, null)).d.user.sessionToken;
+    assert.equal((await call('GET', '/api/admin/shifts', null, aTok)).s, 200);
+    assert.equal((await call('GET', '/api/admin/timesheets', null, aTok)).s, 403);
+    // late class: started 20 min ago, teacher never pressed Start
+    const kid = (await call('GET', '/api/teacher/classes', null, tTok)).d.classes[0].id;
+    const ns = await call('POST', `/api/admin/classes/${kid}/sessions`, { topic: 'Late one', starts_at: at(-20 * 60000), duration_min: 30 });
+    assert.equal(ns.s, 201); const sid = (ns.d.sessions || [ns.d.session])[0].id;
+    const a2 = (await call('GET', '/api/admin/attention')).d; assert.ok(a2.items.noShows.classes.some(x => x.id === sid), 'class no-show');
+    assert.equal((await call('POST', `/api/teacher/sessions/${sid}/start`, {}, tTok)).s, 200);
+    assert.equal((await call('GET', '/api/admin/attention')).d.items.noShows.classes.some(x => x.id === sid), false, 'started: not a no-show');
+    assert.equal((await call('POST', `/api/teacher/sessions/${sid}/start`, {}, global.S2)).s, 403);
+  });
+
+  await t('staff tasks: assign, work on, complete, permissions', async () => {
+    const due = (ms) => new Date(Date.now() + ms).toISOString();
+    assert.equal((await call('POST', '/api/admin/tasks', { assignee_id: teacher.id, title: '' })).s, 400);
+    assert.equal((await call('POST', '/api/admin/tasks', { assignee_id: stu2.id, title: 'x' })).s, 400, 'students get no tasks');
+    assert.equal((await call('POST', '/api/admin/tasks', { assignee_id: teacher.id, title: 'x', priority: 'urgent' })).s, 400);
+    const mk = await call('POST', '/api/admin/tasks', { assignee_id: teacher.id, title: 'Call three quiet students', details: 'Use WhatsApp', priority: 'high', due_at: due(-3600000) }); assert.equal(mk.s, 201);
+    const id = mk.d.task.id;
+    assert.ok((await call('GET', '/api/messages/notifications', null, tTok)).d.notifications.some(n => n.kind === 'task'), 'teacher was told');
+    assert.ok((await call('GET', '/api/admin/attention')).d.counts.tasksOverdue >= 1, 'overdue shows on Home');
+    const mine = (await call('GET', '/api/staff/tasks', null, tTok)).d.tasks; assert.ok(mine.some(x => x.id === id));
+    assert.equal((await call('GET', '/api/staff/tasks', null, global.S2)).s, 403);
+    assert.equal((await call('PATCH', '/api/staff/tasks/' + id, { status: 'in_progress' }, global.S2)).s, 403);
+    assert.equal((await call('PATCH', '/api/staff/tasks/' + id, { status: 'bogus' }, tTok)).s, 400);
+    assert.equal((await call('PATCH', '/api/staff/tasks/' + id, { status: 'in_progress' }, tTok)).s, 200);
+    const done = await call('PATCH', '/api/staff/tasks/' + id, { status: 'done', note: 'Called all three' }, tTok); assert.equal(done.s, 200); assert.ok(done.d.task.done_at);
+    assert.ok((await call('GET', '/api/messages/notifications')).d.notifications.some(n => n.kind === 'task' && /Task done/.test(n.title)), 'creator told when done');
+    assert.equal((await call('GET', '/api/admin/tasks?status=done')).d.tasks.find(x => x.id === id).done_note, 'Called all three');
+    assert.equal((await call('GET', '/api/admin/tasks', null, tTok)).s, 403, 'teachers cannot use the admin list');
+    // another teacher cannot touch it
+    const o = (await call('POST', '/login', { email: 'other@test.com', password: 'otherteach1' }, null)).d.user.sessionToken;
+    assert.equal((await call('PATCH', '/api/staff/tasks/' + id, { status: 'open' }, o)).s, 404);
+    assert.equal((await call('PATCH', '/api/admin/tasks/' + id, { status: 'open' })).s, 200); // admin can reopen
+    assert.equal((await call('DELETE', '/api/admin/tasks/' + id)).s, 200);
+    // finance level can look but not create; support can create
+    const f = await call('POST', '/api/admin/team', { name: 'Fin Three', email: 'fin3@test.com', level: 'finance' }, AT);
+    const fTok = (await call('POST', '/login', { email: 'fin3@test.com', password: f.d.temporaryPassword }, null)).d.user.sessionToken;
+    assert.equal((await call('GET', '/api/admin/tasks', null, fTok)).s, 200);
+    assert.equal((await call('POST', '/api/admin/tasks', { assignee_id: teacher.id, title: 'x' }, fTok)).s, 403);
+  });
+
+  await t('quality audits: checklist, scoring, follow-up task, teacher sees own, permissions', async () => {
+    const cr = (await call('GET', '/api/admin/quality/criteria')).d.criteria; assert.ok(cr.length >= 6);
+    const mine = (await call('POST', '/api/admin/quality/criteria', { label: 'Used the whiteboard well' })); assert.equal(mine.s, 201);
+    assert.equal((await call('POST', '/api/admin/quality/criteria', { label: '' })).s, 400);
+    const act = (await call('GET', '/api/admin/quality/criteria')).d.criteria.filter(c => c.active);
+    const all5 = Object.fromEntries(act.map(c => [c.id, 5]));
+    assert.equal((await call('POST', '/api/admin/quality/audits', { teacher_id: stu2.id, scores: all5 })).s, 400, 'only teachers');
+    assert.equal((await call('POST', '/api/admin/quality/audits', { teacher_id: teacher.id, scores: {} })).s, 400, 'score something');
+    assert.equal((await call('POST', '/api/admin/quality/audits', { teacher_id: teacher.id, scores: { [act[0].id]: 9 } })).s, 400, 'range 1-5');
+    // all 5s with one N/A, one 1: 5*(n-2)+1 over 5*(n-1)
+    const sc = { ...all5, [act[0].id]: 1, [act[1].id]: null }; const n = act.length - 1; const expect = Math.round((5 * (n - 1) + 1) / (5 * n) * 100);
+    const a = await call('POST', '/api/admin/quality/audits', { teacher_id: teacher.id, scores: sc, comments: 'Start on time please', follow_up: { title: 'Plan the first 5 minutes', due_at: new Date(Date.now() + 7 * 86400000).toISOString() } });
+    assert.equal(a.s, 201); assert.equal(a.d.audit.score_pct, expect); assert.ok(a.d.audit.task_id);
+    const tasks = (await call('GET', '/api/staff/tasks', null, tTok)).d.tasks; assert.ok(tasks.some(x => x.id === a.d.audit.task_id), 'follow-up task reached the teacher');
+    const sm = (await call('GET', '/api/admin/quality/summary')).d.teachers.find(x => x.id === teacher.id); assert.equal(sm.audits, 1); assert.equal(sm.avg_pct, expect);
+    const mineA = (await call('GET', '/api/teacher/quality', null, tTok)).d; assert.equal(mineA.average, expect); assert.equal(mineA.audits[0].comments, 'Start on time please');
+    assert.equal((await call('GET', '/api/teacher/quality', null, global.S2)).s, 403);
+    assert.equal((await call('GET', '/api/admin/quality/summary', null, tTok)).s, 403, 'teachers cannot see other teachers');
+    assert.equal((await call('DELETE', '/api/admin/quality/audits/' + a.d.audit.id, null, tTok)).s, 403);
+    const sup = await call('POST', '/api/admin/team', { name: 'Fin Four', email: 'fin4@test.com', level: 'finance' }, AT);
+    const fTok = (await call('POST', '/login', { email: 'fin4@test.com', password: sup.d.temporaryPassword }, null)).d.user.sessionToken;
+    assert.equal((await call('GET', '/api/admin/quality/summary', null, fTok)).s, 200); assert.equal((await call('POST', '/api/admin/quality/audits', { teacher_id: teacher.id, scores: all5 }, fTok)).s, 403, 'finance can look only');
+    const first = (await call('GET', '/api/admin/quality/criteria')).d.criteria; for (const c of first.filter(c => c.active).slice(0, first.filter(c => c.active).length - 1)) assert.equal((await call('PATCH', '/api/admin/quality/criteria/' + c.id, { active: false })).s, 200);
+    const last = (await call('GET', '/api/admin/quality/criteria')).d.criteria.find(c => c.active); assert.equal((await call('PATCH', '/api/admin/quality/criteria/' + last.id, { active: false })).s, 400, 'one stays active');
+    assert.equal((await call('DELETE', '/api/admin/quality/audits/' + a.d.audit.id)).s, 200);
+  });
+
+  await t('class recordings: teacher and admin add a link, students watch', async () => {
+    const sid = global.SES.id;
+    assert.equal((await call('PUT', `/api/teacher/sessions/${sid}/recording`, { recording_url: 'http://insecure' }, tTok)).s, 400);
+    assert.equal((await call('PUT', `/api/teacher/sessions/${sid}/recording`, { recording_url: 'javascript:alert(1)' }, tTok)).s, 400);
+    assert.equal((await call('PUT', `/api/teacher/sessions/${sid}/recording`, { recording_url: 'https://drive.google.com/file/d/abc/view' }, global.S2)).s, 403, 'student cannot');
+    assert.equal((await call('PUT', `/api/teacher/sessions/${sid}/recording`, { recording_url: 'https://drive.google.com/file/d/abc/view' }, tTok)).s, 200);
+    const mine = (await call('GET', '/api/me/recordings', null, global.S2)); assert.equal(mine.s, 200); assert.ok(mine.d.recordings.some(x => x.id === sid && /drive\.google/.test(x.recording_url)));
+    assert.ok((await call('GET', '/api/messages/notifications', null, global.S2)).d.notifications.some(n => /recording/i.test(n.title)), 'class was told');
+    assert.equal((await call('GET', '/api/me/recordings', null, tTok)).s, 403);
+    assert.ok(Array.isArray((await call('GET', '/api/admin/recordings?missing=1')).d.sessions), 'only finished classes are listed');
+    assert.equal((await call('PUT', `/api/admin/sessions/${sid}/recording`, { recording_url: 'https://youtu.be/xyz' })).s, 200);
+    assert.equal((await call('PUT', `/api/admin/sessions/${sid}/recording`, { recording_url: '' })).s, 200, 'removable');
+    assert.equal((await call('GET', '/api/me/recordings', null, global.S2)).d.recordings.some(x => x.id === sid), false);
+    assert.equal((await call('GET', '/api/admin/recordings', null, tTok)).s, 403);
+    assert.equal((await call('PUT', '/api/admin/sessions/999999/recording', { recording_url: 'https://x.example/v' })).s, 404);
+  });
+
+  await t('website editor: banner, contact, team, public /api/site', async () => {
+    const pub0 = await call('GET', '/api/site', null, null); assert.equal(pub0.s, 200); assert.equal(pub0.d.banner.on, false); assert.ok(pub0.d.schools.length >= 4 && typeof pub0.d.schools[0].price_cents === 'number');
+    assert.equal((await call('GET', '/api/admin/site', null, tTok)).s, 403);
+    assert.equal((await call('PUT', '/api/admin/site', { banner: { on: true, text: '' } })).s, 400, 'text needed');
+    assert.equal((await call('PUT', '/api/admin/site', { banner: { on: true, text: 'Hi', link: 'javascript:alert(1)' } })).s, 400);
+    assert.equal((await call('PUT', '/api/admin/site', { contact: { email: 'bad', whatsapp: '' } })).s, 400);
+    assert.equal((await call('PUT', '/api/admin/site', { banner: { on: true, text: 'New term starts 4 January!', link: 'contact.html' }, contact: { email: 'hello@alpha.test', whatsapp: '224626669434' } })).s, 200);
+    const p1 = (await call('GET', '/api/site', null, null)).d; assert.equal(p1.banner.on, true); assert.equal(p1.banner.text, 'New term starts 4 January!'); assert.equal(p1.contact.email, 'hello@alpha.test');
+    assert.equal((await call('POST', '/api/admin/site/team', { name: '' })).s, 400);
+    const m1 = await call('POST', '/api/admin/site/team', { name: 'Ama Mensah', title: 'English teacher', bio: 'Five years online.', school_id: 'english' }); assert.equal(m1.s, 201);
+    const m2 = await call('POST', '/api/admin/site/team', { name: 'Kofi Boateng', title: 'IT teacher', school_id: 'it' }); assert.equal(m2.s, 201);
+    assert.equal((await call('POST', '/api/admin/site/team', { name: 'X', school_id: 'nope' })).s, 400);
+    assert.deepEqual((await call('GET', '/api/site', null, null)).d.team.map(x => x.name), ['Ama Mensah', 'Kofi Boateng']);
+    assert.equal((await call('PATCH', '/api/admin/site/team/' + m2.d.member.id, { move: 'up' })).s, 200);
+    assert.deepEqual((await call('GET', '/api/site', null, null)).d.team.map(x => x.name), ['Kofi Boateng', 'Ama Mensah'], 'reordered');
+    assert.equal((await call('PATCH', '/api/admin/site/team/' + m1.d.member.id, { visible: false })).s, 200);
+    assert.deepEqual((await call('GET', '/api/site', null, null)).d.team.map(x => x.name), ['Kofi Boateng'], 'hidden members are not public');
+    assert.equal((await call('GET', '/api/admin/site')).d.team.length, 2);
+    const fin = await call('POST', '/api/admin/team', { name: 'Fin Five', email: 'fin5@test.com', level: 'finance' }, AT);
+    const fTok = (await call('POST', '/login', { email: 'fin5@test.com', password: fin.d.temporaryPassword }, null)).d.user.sessionToken;
+    assert.equal((await call('GET', '/api/admin/site', null, fTok)).s, 200); assert.equal((await call('PUT', '/api/admin/site', { banner: { on: false, text: '' } }, fTok)).s, 403);
+    assert.equal((await call('DELETE', '/api/admin/site/team/' + m1.d.member.id)).s, 200);
+    assert.equal((await call('PUT', '/api/admin/site', { banner: { on: false, text: '' } })).s, 200); assert.equal((await call('GET', '/api/site', null, null)).d.banner.on, false);
   });
 
   console.log(`\n${passed} passed`);

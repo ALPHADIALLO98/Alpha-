@@ -147,6 +147,7 @@ app.post('/demo-enroll', requireAuth, wrap(async (req, res) => {
 app.use('/api/admin', require('./routes/admin'));
 app.use('/api/me', require('./routes/me'));
 app.use('/api/teacher', require('./routes/teacher'));
+app.use('/api/staff', require('./routes/staff'));
 app.use('/api/messages', require('./routes/messages'));
 app.use('/api', require('./routes/public'));
 app.use('/api/records', require('./routes/records'));
@@ -234,6 +235,7 @@ db.migrate()
   .then(() => db.ensureAdmin())
   .then((r) => {
     if (r === 'no-admin-configured') console.warn('No administrator exists. Set ADMIN_EMAIL and ADMIN_PASSWORD (10+ characters) and restart.');
+    require('./noshow').start();
     app.listen(PORT, () => console.log(`Alpha Academy backend running on port ${PORT}`));
   })
   .catch((e) => { console.error('Startup failed:', e.message); process.exit(1); });

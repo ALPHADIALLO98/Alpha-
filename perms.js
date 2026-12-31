@@ -21,7 +21,7 @@ const allows = (level, area, write) => { const p = (LEVELS[level] || {}).perms |
 
 // first path segment -> area (GET on 'open' segments is allowed for every administrator)
 const SEGMENT_AREA = {
-  users: 'people', 'users.csv': 'people', 'parent-links': 'people', enrollments: 'people',
+  users: 'people', applications: 'people', tasks: 'support', site: 'support', recordings: 'teaching', quality: 'teaching', shifts: 'people', timesheets: 'finance', 'users.csv': 'people', 'parent-links': 'people', enrollments: 'people',
   courses: 'teaching', schools: 'teaching', classes: 'teaching', sessions: 'teaching', timetable: 'teaching', certificates: 'teaching', 'zoom-status': 'teaching', 'unmarked-sessions': 'teaching',
   payments: 'finance', 'payments.csv': 'finance', invoices: 'finance', 'invoices.csv': 'finance', payroll: 'finance', 'payroll.csv': 'finance', teachers: 'finance', reports: 'finance',
   pending: 'support', announcements: 'support',
