@@ -4,6 +4,9 @@ const db = require('../db');
 const { wrap, requireRole } = require('../auth');
 const r = express.Router();
 r.use(requireRole('admin'));
+const perms = require('../perms');
+r.use(perms.guard);
+const isOwner = (u) => (u.admin_level || 'full') === 'owner';
 const { q } = db;
 
 const bad = (res, msg, code = 400) => res.status(code).json({ error: msg });
@@ -74,8 +77,17 @@ r.get('/users/:id', wrap(async (req, res) => {
   const parents = (await q(`SELECT p.id,p.name,p.phone,pl.relation FROM parent_links pl JOIN users p ON p.id=pl.parent_id WHERE pl.student_id=$1 ORDER BY p.name`, [id])).rows;
   res.json({ user: pub(u), enrollments: enr.rows, classes: classes.rows, payments: pays.rows, children: kids, parents });
 }));
+// Only the owner may create, change, suspend, reset or delete administrator accounts, and nobody may touch the owner (except the owner editing their own details).
+function adminTargetBlock(req, target, body = {}) {
+  if (!target || target.role !== 'admin') return null;
+  if (req.user.id === target.id && (body.role !== undefined || body.status !== undefined)) return null; // the self-change rule answers this
+  if (!isOwner(req.user)) return 'Only the owner can change administrator accounts.';
+  if (target.admin_level === 'owner' && !(req.user.id === target.id && body.role === undefined && body.status === undefined)) return 'The owner account cannot be changed here.';
+  return null;
+}
 r.post('/users', wrap(async (req, res) => {
   const { name, email, role = 'student', phone } = req.body;
+  if (role === 'admin') return bad(res, 'Add administrators from the Team & admins page.', 403);
   if (!name || !String(name).trim()) return bad(res, 'Name is required.');
   if (!emailOk(email)) return bad(res, 'A valid email is required.');
   if (!ROLES.includes(role)) return bad(res, 'Role must be student, teacher, parent or admin.');
@@ -103,6 +115,7 @@ r.delete('/users/:id', wrap(async (req, res) => {
   const u = (await q('SELECT id, name, role, status FROM users WHERE id=$1', [id])).rows[0];
   if (!u) return bad(res, 'User not found.', 404);
   if (id === req.user.id) return bad(res, 'You cannot delete your own account.');
+  const blk0 = adminTargetBlock(req, (await q('SELECT * FROM users WHERE id=$1', [id])).rows[0]); if (blk0) return bad(res, blk0, 403);
   if (u.role === 'admin' && u.status === 'active' && (await q("SELECT count(*)::int AS n FROM users WHERE role='admin' AND status='active'")).rows[0].n <= 1) return bad(res, 'This is the last administrator. Create another one first.');
   const used = (await q(`SELECT
       (SELECT count(*) FROM payments WHERE user_id=$1 AND status='paid')::int AS pays,
@@ -122,6 +135,8 @@ r.patch('/users/:id', wrap(async (req, res) => {
   const id = intOr(req.params.id, 0); const b = req.body; const sets = [], v = [];
   const cur = (await q('SELECT * FROM users WHERE id=$1', [id])).rows[0];
   if (!cur) return bad(res, 'User not found.', 404);
+  { const blk = adminTargetBlock(req, cur, b); if (blk) return bad(res, blk, 403); }
+  if (b.role === 'admin' && cur.role !== 'admin') return bad(res, 'Add administrators from the Team & admins page.', 403);
   if (b.role !== undefined && !ROLES.includes(b.role)) return bad(res, 'Invalid role.');
   if (b.status !== undefined && !['active', 'suspended'].includes(b.status)) return bad(res, 'Invalid status.');
   if (id === req.user.id && ((b.role && b.role !== 'admin') || b.status === 'suspended')) return bad(res, 'You cannot change your own role or suspend yourself.');
@@ -133,7 +148,7 @@ r.patch('/users/:id', wrap(async (req, res) => {
     v.push(db.norm(b.email)); sets.push(`email=$${v.length}`);
   }
   if (b.phone !== undefined) { v.push(b.phone || null); sets.push(`phone=$${v.length}`); }
-  if (b.role !== undefined) { v.push(b.role); sets.push(`role=$${v.length}`); }
+  if (b.role !== undefined) { v.push(b.role); sets.push(`role=$${v.length}`); if (b.role !== 'admin') sets.push('admin_level=NULL'); }
   if (b.status !== undefined) { v.push(b.status); sets.push(`status=$${v.length}`); }
   if (!sets.length) return bad(res, 'Nothing to update.');
   v.push(id);
@@ -144,6 +159,7 @@ r.patch('/users/:id', wrap(async (req, res) => {
 }));
 r.post('/users/:id/reset-password', wrap(async (req, res) => {
   const id = intOr(req.params.id, 0);
+  { const t = (await q('SELECT * FROM users WHERE id=$1', [id])).rows[0]; const blk = adminTargetBlock(req, t); if (blk && !(t && t.id === req.user.id)) return bad(res, blk, 403); }
   const pw = tempPassword();
   const u = (await q('UPDATE users SET password_hash=$1, must_change_password=TRUE WHERE id=$2 RETURNING id,email', [db.hashPassword(pw), id])).rows[0];
   if (!u) return bad(res, 'User not found.', 404);
@@ -513,6 +529,120 @@ r.post('/users/:id/reject', wrap(async (req, res) => {
   const n = (await q("DELETE FROM users WHERE id=$1 AND status='pending'", [intOr(req.params.id, 0)])).rowCount;
   if (!n) return bad(res, 'No pending registration found.', 404);
   await db.audit(req.user.id, 'user.reject', 'user', req.params.id); res.json({ ok: true });
+}));
+
+// ---------- team & administrator levels ----------
+const levelInfo = () => Object.entries(perms.LEVELS).map(([id, l]) => ({ id, label: l.label, desc: l.desc, perms: l.perms }));
+r.get('/team', wrap(async (req, res) => {
+  const admins = (await q(`SELECT id,name,email,phone,status,admin_level,created_at,last_login FROM users WHERE role='admin' ORDER BY (admin_level='owner') DESC, created_at`)).rows
+    .map(x => ({ ...x, admin_level: x.admin_level || 'full' }));
+  res.json({ admins, levels: levelInfo(), me: { id: req.user.id, level: req.user.admin_level || 'full', perms: perms.permsOf(req.user.admin_level || 'full'), isOwner: isOwner(req.user) } });
+}));
+const ownerOnly = (req, res, next) => isOwner(req.user) ? next() : bad(res, 'Only the owner can manage administrators.', 403);
+r.post('/team', ownerOnly, wrap(async (req, res) => {
+  const { name, email, phone } = req.body; const level = req.body.level || 'full';
+  if (!name || !String(name).trim()) return bad(res, 'Name is required.');
+  if (!emailOk(email)) return bad(res, 'A valid email is required.');
+  if (!perms.HIRED.includes(level)) return bad(res, 'Choose Full administrator, Finance, Academic or Support.');
+  const pw = tempPassword(); let u;
+  try { u = await db.createUser({ name, email, password: pw, role: 'admin', phone: phone || null, mustChange: true, adminLevel: level }); }
+  catch (e) { return bad(res, e.message, 409); }
+  await db.audit(req.user.id, 'admin.create', 'user', u.id, { email: u.email, level });
+  res.status(201).json({ admin: pub(u), temporaryPassword: pw });
+}));
+async function hiredTarget(req, res) {
+  const t = (await q("SELECT * FROM users WHERE id=$1 AND role='admin'", [intOr(req.params.id, 0)])).rows[0];
+  if (!t) { bad(res, 'Administrator not found.', 404); return null; }
+  if (t.admin_level === 'owner') { bad(res, 'The owner account cannot be changed.', 403); return null; }
+  if (t.id === req.user.id) { bad(res, 'You cannot change your own administrator account.', 403); return null; }
+  return t;
+}
+r.patch('/team/:id', ownerOnly, wrap(async (req, res) => {
+  const t = await hiredTarget(req, res); if (!t) return;
+  const { level, status } = req.body; const sets = [], v = [];
+  if (level !== undefined) { if (!perms.HIRED.includes(level)) return bad(res, 'Invalid level.'); v.push(level); sets.push(`admin_level=$${v.length}`); }
+  if (status !== undefined) { if (!['active', 'suspended'].includes(status)) return bad(res, 'Invalid status.'); v.push(status); sets.push(`status=$${v.length}`); }
+  if (!sets.length) return bad(res, 'Nothing to update.');
+  v.push(t.id);
+  const u = (await q(`UPDATE users SET ${sets.join(',')} WHERE id=$${v.length} RETURNING *`, v)).rows[0];
+  if (status === 'suspended') await db.destroyUserSessions(t.id);
+  await db.audit(req.user.id, 'admin.update', 'user', t.id, { level, status });
+  res.json({ admin: pub(u) });
+}));
+r.delete('/team/:id', ownerOnly, wrap(async (req, res) => {
+  const t = await hiredTarget(req, res); if (!t) return;
+  try {
+    await q('DELETE FROM users WHERE id=$1', [t.id]);
+    await db.audit(req.user.id, 'admin.delete', 'user', t.id, { name: t.name, email: t.email });
+    res.json({ ok: true });
+  } catch (e) {
+    if (e.code !== '23503') throw e; // this admin has recorded actions: keep the records, remove access
+    await q("UPDATE users SET status='suspended' WHERE id=$1", [t.id]); await db.destroyUserSessions(t.id);
+    await db.audit(req.user.id, 'admin.suspend', 'user', t.id, { reason: 'has records' });
+    res.json({ ok: true, suspended: true, message: 'This administrator has recorded actions, so the account was suspended instead of deleted. Their history stays.' });
+  }
+}));
+r.post('/team/:id/reset-password', ownerOnly, wrap(async (req, res) => {
+  const t = (await q("SELECT * FROM users WHERE id=$1 AND role='admin'", [intOr(req.params.id, 0)])).rows[0];
+  if (!t) return bad(res, 'Administrator not found.', 404);
+  if (t.admin_level === 'owner' && t.id !== req.user.id) return bad(res, 'The owner account cannot be changed.', 403);
+  const pw = tempPassword();
+  await q('UPDATE users SET password_hash=$1, must_change_password=TRUE WHERE id=$2', [db.hashPassword(pw), t.id]);
+  await db.destroyUserSessions(t.id);
+  await db.audit(req.user.id, 'user.reset_password', 'user', t.id);
+  res.json({ temporaryPassword: pw });
+}));
+
+// ---------- attention centre: what needs doing right now ----------
+r.get('/attention', wrap(async (req, res) => {
+  const lvl = req.user.admin_level || 'full';
+  const can = (area) => perms.allows(lvl, area, false);
+  const out = { level: lvl, counts: {}, items: {} };
+  const one = async (sql, p) => (await q(sql, p)).rows;
+  if (can('support')) {
+    out.items.registrations = await one("SELECT id,name,email,created_at FROM users WHERE status='pending' ORDER BY created_at LIMIT 5");
+    out.counts.registrations = (await one("SELECT count(*)::int AS n FROM users WHERE status='pending'"))[0].n;
+    out.items.contacts = await one("SELECT id,title,body,created_at FROM notifications WHERE user_id=$1 AND kind='contact' AND read_at IS NULL ORDER BY created_at DESC LIMIT 5", [req.user.id]);
+    out.counts.contacts = (await one("SELECT count(*)::int AS n FROM notifications WHERE user_id=$1 AND kind='contact' AND read_at IS NULL", [req.user.id]))[0].n;
+  }
+  if (can('finance')) {
+    out.items.unpaid = await one(`SELECT i.id, i.period, i.amount_cents, i.due_on, i.created_at, u.name AS student, u.phone, s.name AS school,
+        (i.due_on IS NOT NULL AND i.due_on < current_date) AS overdue
+        FROM invoices i JOIN users u ON u.id=i.user_id JOIN schools s ON s.id=i.school_id
+        WHERE i.status='unpaid' ORDER BY i.created_at LIMIT 6`);
+    const t = (await one("SELECT count(*)::int AS n, coalesce(sum(amount_cents),0)::int AS cents, count(*) FILTER (WHERE due_on < current_date)::int AS overdue FROM invoices WHERE status='unpaid'"))[0];
+    out.counts.unpaid = t.n; out.counts.unpaidCents = t.cents; out.counts.overdue = t.overdue;
+    out.items.hours = await one(`SELECT t.id, t.name, sum(cs.duration_min)::int AS minutes, count(*)::int AS sessions
+        FROM class_sessions cs JOIN classes k ON k.id=cs.class_id JOIN users t ON t.id=k.teacher_id
+        WHERE cs.status='completed' AND cs.confirmed_at IS NULL GROUP BY t.id ORDER BY minutes DESC LIMIT 6`);
+    out.counts.hoursToConfirm = (await one("SELECT count(*)::int AS n FROM class_sessions WHERE status='completed' AND confirmed_at IS NULL"))[0].n;
+  }
+  if (can('teaching')) {
+    out.items.unmarked = await one(`SELECT cs.id, cs.topic, cs.starts_at, k.title AS class_title, t.name AS teacher
+        FROM class_sessions cs JOIN classes k ON k.id=cs.class_id LEFT JOIN users t ON t.id=k.teacher_id
+        WHERE cs.status='scheduled' AND cs.starts_at + (cs.duration_min || ' minutes')::interval < now()
+          AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.session_id=cs.id) ORDER BY cs.starts_at DESC LIMIT 6`);
+    out.counts.unmarked = (await one(`SELECT count(*)::int AS n FROM class_sessions cs WHERE cs.status='scheduled'
+        AND cs.starts_at + (cs.duration_min || ' minutes')::interval < now() AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.session_id=cs.id)`))[0].n;
+    out.items.soon = await one(`SELECT cs.id, cs.topic, cs.starts_at, k.title AS class_title, t.name AS teacher, (cs.join_url IS NULL) AS no_link
+        FROM class_sessions cs JOIN classes k ON k.id=cs.class_id LEFT JOIN users t ON t.id=k.teacher_id
+        WHERE cs.status='scheduled' AND cs.starts_at BETWEEN now() AND now() + interval '24 hours' ORDER BY cs.starts_at LIMIT 6`);
+    out.counts.soon = out.items.soon.length;
+  }
+  if (can('people')) {
+    out.items.atRisk = await one(`SELECT u.id, u.name, u.phone,
+          (SELECT string_agg(DISTINCT e.school_id, ',') FROM enrollments e WHERE e.user_id=u.id AND e.status='active') AS schools,
+          GREATEST((SELECT max(updated_at) FROM lesson_progress WHERE user_id=u.id), (SELECT max(marked_at) FROM attendance WHERE user_id=u.id)) AS last_activity
+        FROM users u
+        WHERE u.role='student' AND u.status='active'
+          AND EXISTS (SELECT 1 FROM enrollments e WHERE e.user_id=u.id AND e.status='active' AND e.created_at < now() - interval '7 days')
+          AND coalesce(GREATEST((SELECT max(updated_at) FROM lesson_progress WHERE user_id=u.id), (SELECT max(marked_at) FROM attendance WHERE user_id=u.id)), 'epoch') < now() - interval '14 days'
+        ORDER BY last_activity NULLS FIRST LIMIT 6`);
+    out.counts.atRisk = (await one(`SELECT count(*)::int AS n FROM users u WHERE u.role='student' AND u.status='active'
+          AND EXISTS (SELECT 1 FROM enrollments e WHERE e.user_id=u.id AND e.status='active' AND e.created_at < now() - interval '7 days')
+          AND coalesce(GREATEST((SELECT max(updated_at) FROM lesson_progress WHERE user_id=u.id), (SELECT max(marked_at) FROM attendance WHERE user_id=u.id)), 'epoch') < now() - interval '14 days'`))[0].n;
+  }
+  res.json(out);
 }));
 
 // ---------- waiting lists ----------
