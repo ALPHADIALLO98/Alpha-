@@ -73,8 +73,21 @@ async function announcementsFor(audience, schoolIds) {
 r.get('/dashboard', wrap(async (req, res) => {
   if (req.user.role !== 'student') return bad(res, 'This page is for student accounts.', 403);
   const sum = await studentSummary(req.user.id);
+  // learning streak: consecutive days (UTC) with any lesson activity, counting today or yesterday as the end
+  const days = (await q(`SELECT to_char(d,'YYYY-MM-DD') AS day, count(*)::int AS n FROM (SELECT (updated_at AT TIME ZONE 'UTC')::date AS d FROM lesson_progress WHERE user_id=$1 AND updated_at > now() - interval '120 days') x GROUP BY d`, [req.user.id])).rows;
+  const byDay = Object.fromEntries(days.map(x => [x.day, x.n])), key = (o) => new Date(Date.now() - o * 86400000).toISOString().slice(0, 10);
+  let streak = 0, o = byDay[key(0)] ? 0 : 1; while (byDay[key(o)] && o < 120) { streak++; o++; }
+  const activity = [6, 5, 4, 3, 2, 1, 0].map(i => ({ day: key(i), n: byDay[key(i)] || 0 }));
   res.json({ user: { id: req.user.id, name: req.user.name, email: req.user.email },
-             ...sum, announcements: await announcementsFor('students', sum.schools.map(s => s.id)), config: await settings() });
+             streak, activity, ...sum, announcements: await announcementsFor('students', sum.schools.map(s => s.id)), config: await settings() });
+}));
+
+// ---- class recordings for my classes ----
+r.get('/recordings', wrap(async (req, res) => {
+  if (req.user.role !== 'student') return bad(res, 'This page is for student accounts.', 403);
+  res.json({ recordings: (await q(`SELECT cs.id, cs.topic, cs.starts_at, cs.recording_url, k.title AS class_title
+      FROM class_sessions cs JOIN classes k ON k.id=cs.class_id JOIN class_students st ON st.class_id=k.id AND st.user_id=$1
+      WHERE cs.recording_url IS NOT NULL ORDER BY cs.starts_at DESC LIMIT 30`, [req.user.id])).rows });
 }));
 
 // ---- the lesson pages report here (silently ignored for non-students / not enrolled) ----

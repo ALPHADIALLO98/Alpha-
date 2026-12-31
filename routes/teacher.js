@@ -197,6 +197,20 @@ async function tellClass(s, what) {
   const stu = (await q('SELECT user_id FROM class_students WHERE class_id=$1', [s.class_id])).rows.map(x => x.user_id);
   for (const sid of stu) await db.notify(await db.familyOf(sid), 'class', what, `${s.class_title}: ${s.topic}`, 'student.html');
 }
+r.post('/sessions/:id/start', wrap(async (req, res) => {
+  const s = await mySession(req, res, int(req.params.id)); if (!s) return;
+  await q('UPDATE class_sessions SET started_at=coalesce(started_at, now()) WHERE id=$1', [s.id]);
+  res.json({ ok: true });
+}));
+r.put('/sessions/:id/recording', wrap(async (req, res) => {
+  const s = await mySession(req, res, int(req.params.id)); if (!s) return;
+  const url = String(req.body.recording_url || '').trim();
+  if (url && !/^https:\/\/[^\s]{4,500}$/.test(url)) return bad(res, 'Paste a full link that starts with https://');
+  const had = (await q('SELECT recording_url FROM class_sessions WHERE id=$1', [s.id])).rows[0].recording_url;
+  await q('UPDATE class_sessions SET recording_url=$1, recording_added_at=CASE WHEN $1::text IS NULL THEN NULL ELSE now() END WHERE id=$2', [url || null, s.id]);
+  if (url && !had) await tellClass(s, 'Class recording available');
+  res.json({ ok: true });
+}));
 r.put('/sessions/:id/link', wrap(async (req, res) => {
   const s = await mySession(req, res, int(req.params.id)); if (!s) return;
   const url = String(req.body.join_url || '').trim();
@@ -232,4 +246,43 @@ r.get('/hours', wrap(async (req, res) => {
   res.json({ period, ...x, hourly_rate_cents: rate, amount_cents: rate == null ? null : Math.round(x.confirmed_min * rate / 60), paid });
 }));
 
+// ---- home screen in one call: today, week, things to do, quiet students, pay ----
+r.get('/overview', wrap(async (req, res) => {
+  const tid = req.user.id, one = async (sql, p) => (await q(sql, p || [tid])).rows;
+  const base = `SELECT cs.id, cs.class_id, cs.topic, cs.starts_at, cs.duration_min, cs.status, cs.started_at, cs.join_url, cs.start_url, k.title AS class_title, c.school_id,
+      (SELECT count(*)::int FROM class_students s WHERE s.class_id=k.id) AS students
+      FROM class_sessions cs JOIN classes k ON k.id=cs.class_id JOIN courses c ON c.id=k.course_id WHERE k.teacher_id=$1`;
+  const week = await one(`${base} AND cs.status IN ('scheduled','live') AND cs.starts_at + (cs.duration_min || ' minutes')::interval > now() AND cs.starts_at < now() + interval '7 days' ORDER BY cs.starts_at LIMIT 40`);
+  const unmarked = await one(`${base} AND cs.status='scheduled' AND cs.starts_at + (cs.duration_min || ' minutes')::interval < now() AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.session_id=cs.id) ORDER BY cs.starts_at DESC LIMIT 20`);
+  const toGrade = await one(`SELECT a.id AS assignment_id, a.class_id, a.title, k.title AS class_title, count(*)::int AS waiting, min(sb.submitted_at) AS oldest
+      FROM submissions sb JOIN assignments a ON a.id=sb.assignment_id JOIN classes k ON k.id=a.class_id
+      WHERE k.teacher_id=$1 AND sb.graded_at IS NULL GROUP BY a.id, k.title ORDER BY oldest LIMIT 8`);
+  const quiet = await one(`SELECT u.id, u.name, u.phone, min(k.title) AS class_title,
+        GREATEST((SELECT max(updated_at) FROM lesson_progress WHERE user_id=u.id), (SELECT max(marked_at) FROM attendance WHERE user_id=u.id)) AS last_activity
+      FROM users u JOIN class_students s ON s.user_id=u.id JOIN classes k ON k.id=s.class_id
+      WHERE k.teacher_id=$1 AND u.status='active' AND s.joined_at < now() - interval '7 days'
+        AND coalesce(GREATEST((SELECT max(updated_at) FROM lesson_progress WHERE user_id=u.id), (SELECT max(marked_at) FROM attendance WHERE user_id=u.id)), 'epoch') < now() - interval '14 days'
+      GROUP BY u.id ORDER BY last_activity NULLS FIRST LIMIT 8`);
+  const stats = (await one(`SELECT (SELECT count(DISTINCT s.user_id)::int FROM class_students s JOIN classes k ON k.id=s.class_id WHERE k.teacher_id=$1 AND k.status<>'archived') AS students,
+      (SELECT count(*)::int FROM classes WHERE teacher_id=$1 AND status<>'archived') AS classes`))[0];
+  const m = async (period) => (await one(`SELECT coalesce(sum(cs.duration_min) FILTER (WHERE cs.status='completed' AND cs.confirmed_at IS NOT NULL),0)::int AS confirmed_min,
+      coalesce(sum(cs.duration_min) FILTER (WHERE cs.status='completed' AND cs.confirmed_at IS NULL),0)::int AS waiting_min
+      FROM class_sessions cs JOIN classes k ON k.id=cs.class_id WHERE k.teacher_id=$1 AND to_char(cs.starts_at AT TIME ZONE 'UTC','YYYY-MM')=$2`, [tid, period]))[0];
+  const now = new Date(), cur = now.toISOString().slice(0, 7);
+  const prev = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+  const rate = (await one('SELECT hourly_rate_cents FROM users WHERE id=$1'))[0].hourly_rate_cents;
+  const hours = { period: cur, ...(await m(cur)), prev: { period: prev, ...(await m(prev)) }, hourly_rate_cents: rate };
+  hours.amount_cents = rate == null ? null : Math.round(hours.confirmed_min * rate / 60);
+  hours.pending_cents = rate == null ? null : Math.round(hours.waiting_min * rate / 60);
+  const tasks = await one("SELECT id,title,priority,status,due_at FROM tasks WHERE assignee_id=$1 AND status<>'done' ORDER BY (due_at IS NULL), due_at, id LIMIT 6");
+  res.json({ week, unmarked, toGrade, quiet, stats, hours, tasks });
+}));
+
+// my quality reviews (teachers see their own results, openly)
+r.get('/quality', wrap(async (req, res) => {
+  const rows = (await q(`SELECT a.id, a.score_pct, a.scores, a.comments, a.created_at, b.name AS reviewer, cs.topic, k.title AS class_title
+      FROM quality_audits a LEFT JOIN users b ON b.id=a.audited_by LEFT JOIN class_sessions cs ON cs.id=a.session_id LEFT JOIN classes k ON k.id=cs.class_id
+      WHERE a.teacher_id=$1 ORDER BY a.created_at DESC LIMIT 20`, [req.user.id])).rows;
+  res.json({ audits: rows, average: rows.length ? Math.round(rows.reduce((a, x) => a + x.score_pct, 0) / rows.length) : null });
+}));
 module.exports = r;

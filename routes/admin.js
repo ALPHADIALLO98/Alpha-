@@ -593,17 +593,332 @@ r.post('/team/:id/reset-password', ownerOnly, wrap(async (req, res) => {
   res.json({ temporaryPassword: pw });
 }));
 
+
+// ---------- teacher applications (the "Teach with us" form) ----------
+const APP_STATUS = ['new', 'shortlisted', 'interview', 'rejected', 'hired'];
+r.get('/applications', wrap(async (req, res) => {
+  const st = APP_STATUS.includes(req.query.status) ? req.query.status : null, term = String(req.query.q || '').trim();
+  const params = [], where = [];
+  if (st) { params.push(st); where.push(`status=$${params.length}`); }
+  if (term) { params.push('%' + term.toLowerCase() + '%'); where.push(`(lower(name) LIKE $${params.length} OR lower(email) LIKE $${params.length})`); }
+  const rows = (await q(`SELECT * FROM teacher_applications ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY (status='new') DESC, created_at DESC LIMIT 200`, params)).rows;
+  const counts = Object.fromEntries((await q('SELECT status, count(*)::int AS n FROM teacher_applications GROUP BY status')).rows.map(x => [x.status, x.n]));
+  res.json({ applications: rows, counts });
+}));
+r.patch('/applications/:id', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0), b = req.body || {};
+  const a = (await q('SELECT * FROM teacher_applications WHERE id=$1', [id])).rows[0];
+  if (!a) return bad(res, 'Application not found.', 404);
+  if (a.status === 'hired') return bad(res, 'This person is already hired. Manage them in Users.');
+  const status = b.status === undefined ? a.status : b.status;
+  if (!APP_STATUS.includes(status) || status === 'hired') return bad(res, 'Choose New, Shortlisted, Interview or Rejected. Use the Hire button to hire.');
+  const notes = b.notes === undefined ? a.notes : String(b.notes || '').slice(0, 2000);
+  const x = (await q('UPDATE teacher_applications SET status=$1, notes=$2, reviewed_by=$3, reviewed_at=now() WHERE id=$4 RETURNING *', [status, notes, req.user.id, id])).rows[0];
+  await db.audit(req.user.id, 'application.review', 'application', id, { status });
+  res.json({ application: x });
+}));
+r.post('/applications/:id/hire', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0);
+  const a = (await q('SELECT * FROM teacher_applications WHERE id=$1', [id])).rows[0];
+  if (!a) return bad(res, 'Application not found.', 404);
+  if (a.status === 'hired') return bad(res, 'This person is already hired.');
+  const pw = tempPassword(); let u;
+  try { u = await db.createUser({ name: a.name, email: a.email, password: pw, role: 'teacher', phone: a.phone || null, mustChange: true }); }
+  catch (e) { return bad(res, 'An account with this email already exists. Open it in Users instead.', 409); }
+  await q("UPDATE teacher_applications SET status='hired', user_id=$1, reviewed_by=$2, reviewed_at=now() WHERE id=$3", [u.id, req.user.id, id]);
+  await db.audit(req.user.id, 'application.hire', 'user', u.id, { application: id, email: u.email });
+  res.status(201).json({ user: pub(u), temporaryPassword: pw });
+}));
+r.delete('/applications/:id', wrap(async (req, res) => {
+  const a = (await q('SELECT status FROM teacher_applications WHERE id=$1', [intOr(req.params.id, 0)])).rows[0];
+  if (!a) return bad(res, 'Application not found.', 404);
+  if (a.status !== 'rejected') return bad(res, 'Only rejected applications can be deleted.');
+  await q('DELETE FROM teacher_applications WHERE id=$1', [intOr(req.params.id, 0)]);
+  res.json({ ok: true });
+}));
+
+
+// ---------- staff shifts and timesheets ----------
+const iso = (v) => { const d = new Date(v); return isNaN(d) ? null : d; };
+r.get('/shifts/staff', wrap(async (req, res) => res.json({ staff: (await q("SELECT id,name,role,email FROM users WHERE role IN ('teacher','admin') AND status='active' ORDER BY role, name")).rows })));
+r.get('/shifts', wrap(async (req, res) => {
+  const from = iso(req.query.from) || new Date(Date.now() - 86400000), to = iso(req.query.to) || new Date(Date.now() + 14 * 86400000);
+  const params = [from, to]; let w = '';
+  if (intOr(req.query.user_id, 0)) { params.push(intOr(req.query.user_id, 0)); w = ` AND sh.user_id=$${params.length}`; }
+  const rows = (await q(`SELECT sh.*, u.name AS person, u.role, u.phone FROM shifts sh JOIN users u ON u.id=sh.user_id
+      WHERE sh.starts_at >= $1 AND sh.starts_at < $2${w} ORDER BY sh.starts_at LIMIT 500`, params)).rows;
+  res.json({ shifts: rows });
+}));
+r.post('/shifts', wrap(async (req, res) => {
+  const b = req.body || {}, uid = intOr(b.user_id, 0), title = String(b.title || '').trim().slice(0, 120), a = iso(b.starts_at), z = iso(b.ends_at);
+  const weeks = Math.min(12, Math.max(0, intOr(b.repeat_weeks, 0)));
+  if (!title) return bad(res, 'Give the shift a title, for example "Support desk".');
+  if (!a || !z) return bad(res, 'Choose the start and end time.');
+  if (z <= a) return bad(res, 'The shift must end after it starts.');
+  if (z - a > 16 * 3600000) return bad(res, 'A shift can be 16 hours long at most.');
+  const u = (await q("SELECT id,name,role,status FROM users WHERE id=$1", [uid])).rows[0];
+  if (!u || !['teacher', 'admin'].includes(u.role) || u.status !== 'active') return bad(res, 'Choose an active teacher or administrator.');
+  const made = [];
+  for (let i = 0; i <= weeks; i++) {
+    const s0 = new Date(a.getTime() + i * 7 * 86400000), e0 = new Date(z.getTime() + i * 7 * 86400000);
+    if ((await q("SELECT 1 FROM shifts WHERE user_id=$1 AND status='scheduled' AND starts_at < $3 AND ends_at > $2", [uid, s0, e0])).rowCount)
+      return bad(res, `${u.name} already has a shift at that time${i ? ' (week ' + (i + 1) + ')' : ''}.`, 409);
+    made.push([s0, e0]);
+  }
+  const out = [];
+  for (const [s0, e0] of made) out.push((await q('INSERT INTO shifts (user_id,title,starts_at,ends_at,notes,created_by) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *', [uid, title, s0, e0, String(b.notes || '').slice(0, 500) || null, req.user.id])).rows[0]);
+  await db.notify([uid], 'shift', 'New shift for you', `${title}: ${a.toISOString().slice(0, 16).replace('T', ' ')} UTC${weeks ? ' (repeats weekly for ' + (weeks + 1) + ' weeks)' : ''}.`, u.role === 'admin' ? 'admin/index.html#myshifts' : 'teacher.html');
+  await db.audit(req.user.id, 'shift.create', 'user', uid, { title, count: out.length });
+  res.status(201).json({ shifts: out });
+}));
+r.patch('/shifts/:id', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0), b = req.body || {};
+  const s = (await q('SELECT * FROM shifts WHERE id=$1', [id])).rows[0];
+  if (!s) return bad(res, 'Shift not found.', 404);
+  if (s.clock_in) return bad(res, 'This shift already has clock times. Adjust it in Timesheets.');
+  const title = b.title === undefined ? s.title : String(b.title).trim().slice(0, 120), a = b.starts_at ? iso(b.starts_at) : new Date(s.starts_at), z = b.ends_at ? iso(b.ends_at) : new Date(s.ends_at);
+  const status = b.status === undefined ? s.status : b.status;
+  if (!title || !a || !z || z <= a) return bad(res, 'Check the title and times.');
+  if (!['scheduled', 'cancelled'].includes(status)) return bad(res, 'Invalid status.');
+  if (status === 'scheduled' && (await q("SELECT 1 FROM shifts WHERE user_id=$1 AND id<>$2 AND status='scheduled' AND starts_at < $4 AND ends_at > $3", [s.user_id, id, a, z])).rowCount) return bad(res, 'This overlaps another shift of the same person.', 409);
+  const x = (await q('UPDATE shifts SET title=$1, starts_at=$2, ends_at=$3, status=$4, notes=$5, noshow_alerted_at=NULL WHERE id=$6 RETURNING *', [title, a, z, status, b.notes === undefined ? s.notes : String(b.notes || '').slice(0, 500) || null, id])).rows[0];
+  await db.audit(req.user.id, 'shift.update', 'user', s.user_id, { shift: id, status });
+  res.json({ shift: x });
+}));
+r.delete('/shifts/:id', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0), s = (await q('SELECT clock_in FROM shifts WHERE id=$1', [id])).rows[0];
+  if (!s) return bad(res, 'Shift not found.', 404);
+  if (s.clock_in) return bad(res, 'This shift already has clock times and cannot be deleted. Cancel it or adjust it in Timesheets.');
+  await q('DELETE FROM shifts WHERE id=$1', [id]); res.json({ ok: true });
+}));
+const TSSQL = `SELECT sh.id, sh.title, sh.starts_at, sh.ends_at, sh.clock_in, sh.clock_out, sh.approved_at, sh.approved_minutes, u.id AS user_id, u.name AS person, u.role,
+    (extract(epoch FROM (coalesce(sh.clock_out, least(now(), sh.ends_at)) - sh.clock_in))/60)::int AS worked_min
+    FROM shifts sh JOIN users u ON u.id=sh.user_id WHERE sh.clock_in IS NOT NULL`;
+r.get('/timesheets', wrap(async (req, res) => {
+  const st = req.query.status, from = iso(req.query.from) || new Date(Date.now() - 31 * 86400000), to = iso(req.query.to) || new Date(Date.now() + 86400000);
+  let w = ' AND sh.starts_at >= $1 AND sh.starts_at < $2';
+  if (st === 'pending') w += ' AND sh.approved_at IS NULL'; else if (st === 'approved') w += ' AND sh.approved_at IS NOT NULL';
+  const rows = (await q(`${TSSQL}${w} ORDER BY sh.starts_at DESC LIMIT 300`, [from, to])).rows;
+  const noshows = await require('../noshow').current();
+  res.json({ timesheets: rows, noshows });
+}));
+r.post('/timesheets/:id/approve', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0), s = (await q('SELECT * FROM shifts WHERE id=$1', [id])).rows[0];
+  if (!s || !s.clock_in) return bad(res, 'Timesheet not found.', 404);
+  if (!s.clock_out) return bad(res, 'This person has not clocked out yet. Use "Close shift" if they forgot.');
+  if (s.approved_at) return bad(res, 'Already approved.');
+  const worked = Math.max(0, Math.round((new Date(s.clock_out) - new Date(s.clock_in)) / 60000));
+  const minutes = req.body && req.body.minutes != null && req.body.minutes !== '' ? intOr(req.body.minutes, -1) : worked;
+  if (minutes < 0 || minutes > 960) return bad(res, 'Minutes must be between 0 and 960.');
+  const x = (await q('UPDATE shifts SET approved_at=now(), approved_by=$1, approved_minutes=$2 WHERE id=$3 RETURNING *', [req.user.id, minutes, id])).rows[0];
+  await db.audit(req.user.id, 'timesheet.approve', 'user', s.user_id, { shift: id, minutes });
+  res.json({ shift: x });
+}));
+r.post('/timesheets/:id/close', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0), s = (await q('SELECT * FROM shifts WHERE id=$1', [id])).rows[0];
+  if (!s || !s.clock_in) return bad(res, 'Timesheet not found.', 404);
+  if (s.clock_out) return bad(res, 'Already closed.');
+  const when = new Date(Math.min(Date.now(), new Date(s.ends_at).getTime()));
+  const x = (await q('UPDATE shifts SET clock_out=$1 WHERE id=$2 RETURNING *', [when, id])).rows[0];
+  await db.audit(req.user.id, 'timesheet.close', 'user', s.user_id, { shift: id });
+  res.json({ shift: x });
+}));
+
+
+// ---------- staff tasks ----------
+const TASK_PRI = ['low', 'normal', 'high'], TASK_ST = ['open', 'in_progress', 'done'];
+r.get('/tasks', wrap(async (req, res) => {
+  const where = [], params = [];
+  if (TASK_ST.includes(req.query.status)) { params.push(req.query.status); where.push(`t.status=$${params.length}`); }
+  else if (req.query.status === 'active') where.push("t.status<>'done'");
+  if (intOr(req.query.assignee, 0)) { params.push(intOr(req.query.assignee, 0)); where.push(`t.assignee_id=$${params.length}`); }
+  const rows = (await q(`SELECT t.*, a.name AS assignee, a.role AS assignee_role, a.phone AS assignee_phone, c.name AS created_by_name,
+      (t.status<>'done' AND t.due_at IS NOT NULL AND t.due_at < now()) AS overdue
+      FROM tasks t JOIN users a ON a.id=t.assignee_id LEFT JOIN users c ON c.id=t.created_by ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY (t.status='done'), (t.due_at IS NULL), t.due_at, t.id DESC LIMIT 300`, params)).rows;
+  res.json({ tasks: rows });
+}));
+r.post('/tasks', wrap(async (req, res) => {
+  const b = req.body || {}, title = String(b.title || '').trim().slice(0, 160), uid = intOr(b.assignee_id, 0);
+  const due = b.due_at ? new Date(b.due_at) : null, pri = b.priority || 'normal';
+  if (!title) return bad(res, 'Give the task a title.');
+  if (due && isNaN(due)) return bad(res, 'Check the due date.');
+  if (!TASK_PRI.includes(pri)) return bad(res, 'Priority must be low, normal or high.');
+  const u = (await q("SELECT id,name,role,status FROM users WHERE id=$1", [uid])).rows[0];
+  if (!u || !['teacher', 'admin'].includes(u.role) || u.status !== 'active') return bad(res, 'Choose an active teacher or administrator.');
+  const t = (await q('INSERT INTO tasks (title,details,assignee_id,created_by,priority,due_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *', [title, String(b.details || '').trim().slice(0, 2000) || null, uid, req.user.id, pri, due])).rows[0];
+  if (uid !== req.user.id) await db.notify([uid], 'task', `New task: ${title}`, `${req.user.name} gave you a task${due ? ' due ' + due.toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : ''}.`, u.role === 'admin' ? 'admin/index.html#mytasks' : 'teacher.html');
+  await db.audit(req.user.id, 'task.create', 'user', uid, { task: t.id, title });
+  res.status(201).json({ task: t });
+}));
+r.patch('/tasks/:id', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0), b = req.body || {}, t = (await q('SELECT * FROM tasks WHERE id=$1', [id])).rows[0];
+  if (!t) return bad(res, 'Task not found.', 404);
+  const title = b.title === undefined ? t.title : String(b.title).trim().slice(0, 160), pri = b.priority === undefined ? t.priority : b.priority, status = b.status === undefined ? t.status : b.status;
+  const due = b.due_at === undefined ? t.due_at : (b.due_at ? new Date(b.due_at) : null);
+  if (!title || !TASK_PRI.includes(pri) || !TASK_ST.includes(status) || (due && isNaN(new Date(due)))) return bad(res, 'Check the task details.');
+  let assignee = t.assignee_id;
+  if (b.assignee_id !== undefined && intOr(b.assignee_id, 0) !== t.assignee_id) {
+    const u = (await q("SELECT id,role,status FROM users WHERE id=$1", [intOr(b.assignee_id, 0)])).rows[0];
+    if (!u || !['teacher', 'admin'].includes(u.role) || u.status !== 'active') return bad(res, 'Choose an active teacher or administrator.');
+    assignee = u.id; await db.notify([u.id], 'task', `New task: ${title}`, `${req.user.name} gave you a task.`, u.role === 'admin' ? 'admin/index.html#mytasks' : 'teacher.html');
+  }
+  const x = (await q(`UPDATE tasks SET title=$1, details=$2, priority=$3, status=$4, due_at=$5, assignee_id=$6, done_at=CASE WHEN $4='done' THEN coalesce(done_at, now()) ELSE NULL END WHERE id=$7 RETURNING *`,
+    [title, b.details === undefined ? t.details : String(b.details || '').slice(0, 2000) || null, pri, status, due, assignee, id])).rows[0];
+  res.json({ task: x });
+}));
+r.delete('/tasks/:id', wrap(async (req, res) => { await q('DELETE FROM tasks WHERE id=$1', [intOr(req.params.id, 0)]); res.json({ ok: true }); }));
+
+
+// ---------- quality audits ----------
+r.get('/quality/criteria', wrap(async (req, res) => res.json({ criteria: (await q('SELECT * FROM quality_criteria ORDER BY active DESC, sort, id')).rows })));
+r.post('/quality/criteria', wrap(async (req, res) => {
+  const label = String((req.body || {}).label || '').trim().slice(0, 140);
+  if (!label) return bad(res, 'Write the question.');
+  const n = (await q('SELECT coalesce(max(sort),0)+1 AS n FROM quality_criteria')).rows[0].n;
+  res.status(201).json({ criterion: (await q('INSERT INTO quality_criteria (label, sort) VALUES ($1,$2) RETURNING *', [label, n])).rows[0] });
+}));
+r.patch('/quality/criteria/:id', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0), b = req.body || {}, c = (await q('SELECT * FROM quality_criteria WHERE id=$1', [id])).rows[0];
+  if (!c) return bad(res, 'Not found.', 404);
+  const label = b.label === undefined ? c.label : String(b.label).trim().slice(0, 140), active = b.active === undefined ? c.active : !!b.active;
+  if (!label) return bad(res, 'Write the question.');
+  if (!active && c.active && (await q('SELECT count(*)::int AS n FROM quality_criteria WHERE active AND id<>$1', [id])).rows[0].n < 1) return bad(res, 'Keep at least one question active.');
+  res.json({ criterion: (await q('UPDATE quality_criteria SET label=$1, active=$2 WHERE id=$3 RETURNING *', [label, active, id])).rows[0] });
+}));
+r.get('/quality/summary', wrap(async (req, res) => {
+  const rows = (await q(`SELECT u.id, u.name, count(a.id)::int AS audits, round(avg(a.score_pct))::int AS avg_pct, max(a.created_at) AS last_at,
+      (SELECT score_pct FROM quality_audits x WHERE x.teacher_id=u.id ORDER BY created_at DESC LIMIT 1) AS last_pct,
+      (SELECT round(avg(score_pct))::int FROM (SELECT score_pct FROM quality_audits x WHERE x.teacher_id=u.id ORDER BY created_at DESC OFFSET 1 LIMIT 3) y) AS before_pct
+      FROM users u LEFT JOIN quality_audits a ON a.teacher_id=u.id WHERE u.role='teacher' AND u.status='active' GROUP BY u.id ORDER BY (count(a.id)=0) DESC, avg(a.score_pct) NULLS FIRST, u.name`)).rows;
+  res.json({ teachers: rows });
+}));
+r.get('/quality/audits', wrap(async (req, res) => {
+  const params = [], w = [];
+  if (intOr(req.query.teacher, 0)) { params.push(intOr(req.query.teacher, 0)); w.push(`a.teacher_id=$${params.length}`); }
+  res.json({ audits: (await q(`SELECT a.*, t.name AS teacher, b.name AS auditor, cs.topic, k.title AS class_title
+      FROM quality_audits a JOIN users t ON t.id=a.teacher_id LEFT JOIN users b ON b.id=a.audited_by LEFT JOIN class_sessions cs ON cs.id=a.session_id LEFT JOIN classes k ON k.id=cs.class_id
+      ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY a.created_at DESC LIMIT 100`, params)).rows });
+}));
+r.get('/quality/sessions/:teacherId', wrap(async (req, res) => res.json({ sessions: (await q(`SELECT cs.id, cs.topic, cs.starts_at, k.title AS class_title FROM class_sessions cs JOIN classes k ON k.id=cs.class_id
+    WHERE k.teacher_id=$1 AND cs.starts_at < now() AND cs.status<>'cancelled' ORDER BY cs.starts_at DESC LIMIT 15`, [intOr(req.params.teacherId, 0)])).rows })));
+r.post('/quality/audits', wrap(async (req, res) => {
+  const b = req.body || {}, tid = intOr(b.teacher_id, 0);
+  const t = (await q("SELECT id,name FROM users WHERE id=$1 AND role='teacher'", [tid])).rows[0];
+  if (!t) return bad(res, 'Choose a teacher.');
+  const crit = (await q('SELECT id,label FROM quality_criteria WHERE active ORDER BY sort,id')).rows;
+  const given = b.scores || {}, scores = []; let sum = 0, n = 0;
+  for (const c of crit) {
+    const v = given[c.id]; if (v === null || v === undefined || v === '' || v === 'na') { scores.push({ id: c.id, label: c.label, score: null }); continue; }
+    const x = intOr(v, 0); if (x < 1 || x > 5) return bad(res, 'Scores go from 1 to 5.');
+    scores.push({ id: c.id, label: c.label, score: x }); sum += x; n++;
+  }
+  if (!n) return bad(res, 'Score at least one question.');
+  const pct = Math.round(sum / (5 * n) * 100);
+  let sid = null;
+  if (b.session_id) { sid = intOr(b.session_id, 0); if (!(await q('SELECT 1 FROM class_sessions cs JOIN classes k ON k.id=cs.class_id WHERE cs.id=$1 AND k.teacher_id=$2', [sid, tid])).rowCount) return bad(res, 'That class does not belong to this teacher.'); }
+  const comments = String(b.comments || '').trim().slice(0, 2000) || null;
+  let taskId = null;
+  const fu = b.follow_up;
+  if (fu && String(fu.title || '').trim()) {
+    const due = fu.due_at ? new Date(fu.due_at) : null; if (due && isNaN(due)) return bad(res, 'Check the follow-up due date.');
+    taskId = (await q('INSERT INTO tasks (title,details,assignee_id,created_by,priority,due_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id', [String(fu.title).trim().slice(0, 160), comments, tid, req.user.id, pct < 60 ? 'high' : 'normal', due])).rows[0].id;
+  }
+  const a = (await q('INSERT INTO quality_audits (teacher_id,session_id,audited_by,scores,score_pct,comments,task_id) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *', [tid, sid, req.user.id, JSON.stringify(scores), pct, comments, taskId])).rows[0];
+  await db.notify([tid], 'quality', `Quality review: ${pct}%`, `${req.user.name} reviewed your teaching and scored ${pct}%.${comments ? '\n\n' + comments : ''}${taskId ? '\n\nA follow-up task was added for you.' : ''}`, 'teacher.html');
+  await db.audit(req.user.id, 'quality.audit', 'user', tid, { audit: a.id, pct });
+  res.status(201).json({ audit: a });
+}));
+r.delete('/quality/audits/:id', wrap(async (req, res) => { await q('DELETE FROM quality_audits WHERE id=$1', [intOr(req.params.id, 0)]); res.json({ ok: true }); }));
+
+
+// ---------- class recordings ----------
+r.get('/recordings', wrap(async (req, res) => {
+  const missing = req.query.missing === '1';
+  res.json({ sessions: (await q(`SELECT cs.id, cs.topic, cs.starts_at, cs.recording_url, cs.recording_added_at, k.title AS class_title, t.name AS teacher
+      FROM class_sessions cs JOIN classes k ON k.id=cs.class_id LEFT JOIN users t ON t.id=k.teacher_id
+      WHERE cs.status<>'cancelled' AND cs.starts_at + (cs.duration_min || ' minutes')::interval < now() ${missing ? 'AND cs.recording_url IS NULL' : ''}
+      ORDER BY cs.starts_at DESC LIMIT 200`)).rows });
+}));
+r.put('/sessions/:id/recording', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0), url = String((req.body || {}).recording_url || '').trim();
+  if (url && !/^https:\/\/[^\s]{4,500}$/.test(url)) return bad(res, 'Paste a full link that starts with https://');
+  const s = (await q('SELECT cs.id, cs.class_id, cs.topic, cs.recording_url, k.title AS class_title FROM class_sessions cs JOIN classes k ON k.id=cs.class_id WHERE cs.id=$1', [id])).rows[0];
+  if (!s) return bad(res, 'Session not found.', 404);
+  await q('UPDATE class_sessions SET recording_url=$1, recording_added_at=CASE WHEN $1::text IS NULL THEN NULL ELSE now() END WHERE id=$2', [url || null, id]);
+  if (url && !s.recording_url) {
+    const stu = (await q('SELECT user_id FROM class_students WHERE class_id=$1', [s.class_id])).rows.map(x => x.user_id);
+    for (const u of stu) await db.notify(await db.familyOf(u), 'class', 'Class recording available', `${s.class_title}: ${s.topic}`, 'student.html');
+  }
+  await db.audit(req.user.id, 'recording.set', 'session', id, { has: !!url });
+  res.json({ ok: true });
+}));
+
+
+// ---------- website editor: banner, contact, public team ----------
+const putSetting = (k, v) => q('INSERT INTO settings (key,value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value', [k, String(v)]);
+r.get('/site', wrap(async (req, res) => res.json({
+  banner: { on: (await db.setting('site_banner_on', '0')) === '1', text: await db.setting('site_banner_text', ''), link: await db.setting('site_banner_link', '') },
+  contact: { email: await db.setting('academy_email', ''), whatsapp: await db.setting('academy_whatsapp', '') },
+  team: (await q('SELECT * FROM site_team ORDER BY sort, id')).rows })));
+r.put('/site', wrap(async (req, res) => {
+  const b = req.body || {};
+  if (b.banner) {
+    const text = String(b.banner.text || '').trim(), link = String(b.banner.link || '').trim();
+    if (text.length > 200) return bad(res, 'The banner text can be 200 characters at most.');
+    if (link && !/^https?:\/\/[^\s]{4,300}$/.test(link) && !/^[\w./-]+\.html$/.test(link)) return bad(res, 'The banner link must start with https:// (or be a page of the site such as contact.html).');
+    if (b.banner.on && !text) return bad(res, 'Write the banner text first.');
+    await putSetting('site_banner_text', text); await putSetting('site_banner_link', link); await putSetting('site_banner_on', b.banner.on ? '1' : '0');
+  }
+  if (b.contact) {
+    const em = String(b.contact.email || '').trim(), wa = String(b.contact.whatsapp || '').replace(/[\s()+-]/g, '');
+    if (em && !emailOk(em)) return bad(res, 'Enter a valid email address.');
+    if (wa && !/^\d{8,15}$/.test(wa)) return bad(res, 'Enter the WhatsApp number with country code, digits only, for example 233241234567.');
+    await putSetting('academy_email', em); await putSetting('academy_whatsapp', wa);
+  }
+  await db.audit(req.user.id, 'site.update', 'site', 0, {});
+  res.json({ ok: true });
+}));
+const teamBody = (b, cur = {}) => {
+  const name = b.name === undefined ? cur.name : String(b.name).trim().slice(0, 100), title = b.title === undefined ? cur.title : String(b.title || '').trim().slice(0, 100), bio = b.bio === undefined ? cur.bio : String(b.bio || '').trim().slice(0, 600);
+  const school = b.school_id === undefined ? cur.school_id : (b.school_id || null), visible = b.visible === undefined ? (cur.visible === undefined ? true : cur.visible) : !!b.visible;
+  if (!name) return { err: 'Enter the name.' };
+  if (school && !['english', 'french', 'arabic', 'it'].includes(school)) return { err: 'Unknown school.' };
+  return { name, title: title || null, bio: bio || null, school, visible };
+};
+r.post('/site/team', wrap(async (req, res) => {
+  const t = teamBody(req.body || {}); if (t.err) return bad(res, t.err);
+  const n = (await q('SELECT coalesce(max(sort),0)+1 AS n FROM site_team')).rows[0].n;
+  res.status(201).json({ member: (await q('INSERT INTO site_team (name,title,bio,school_id,visible,sort) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *', [t.name, t.title, t.bio, t.school, t.visible, n])).rows[0] });
+}));
+r.patch('/site/team/:id', wrap(async (req, res) => {
+  const id = intOr(req.params.id, 0), cur = (await q('SELECT * FROM site_team WHERE id=$1', [id])).rows[0]; if (!cur) return bad(res, 'Not found.', 404);
+  const t = teamBody(req.body || {}, cur); if (t.err) return bad(res, t.err);
+  let sort = cur.sort;
+  if (req.body.move === 'up' || req.body.move === 'down') {
+    const nb = (await q(req.body.move === 'up' ? 'SELECT * FROM site_team WHERE (sort,id) < ($1,$2) ORDER BY sort DESC, id DESC LIMIT 1' : 'SELECT * FROM site_team WHERE (sort,id) > ($1,$2) ORDER BY sort, id LIMIT 1', [cur.sort, cur.id])).rows[0];
+    if (nb) { await q('UPDATE site_team SET sort=$1 WHERE id=$2', [cur.sort, nb.id]); sort = nb.sort; if (sort === cur.sort) { sort = cur.sort + (req.body.move === 'up' ? -1 : 1); await q('UPDATE site_team SET sort=$1 WHERE id=$2', [cur.sort, nb.id]); } }
+  }
+  res.json({ member: (await q('UPDATE site_team SET name=$1,title=$2,bio=$3,school_id=$4,visible=$5,sort=$6 WHERE id=$7 RETURNING *', [t.name, t.title, t.bio, t.school, t.visible, sort, id])).rows[0] });
+}));
+r.delete('/site/team/:id', wrap(async (req, res) => { await q('DELETE FROM site_team WHERE id=$1', [intOr(req.params.id, 0)]); res.json({ ok: true }); }));
+
 // ---------- attention centre: what needs doing right now ----------
 r.get('/attention', wrap(async (req, res) => {
   const lvl = req.user.admin_level || 'full';
   const can = (area) => perms.allows(lvl, area, false);
   const out = { level: lvl, counts: {}, items: {} };
+  try { await require('../noshow').check(); } catch (e) { console.error('noshow check failed:', e.message); }
   const one = async (sql, p) => (await q(sql, p)).rows;
   if (can('support')) {
     out.items.registrations = await one("SELECT id,name,email,created_at FROM users WHERE status='pending' ORDER BY created_at LIMIT 5");
     out.counts.registrations = (await one("SELECT count(*)::int AS n FROM users WHERE status='pending'"))[0].n;
     out.items.contacts = await one("SELECT id,title,body,created_at FROM notifications WHERE user_id=$1 AND kind='contact' AND read_at IS NULL ORDER BY created_at DESC LIMIT 5", [req.user.id]);
     out.counts.contacts = (await one("SELECT count(*)::int AS n FROM notifications WHERE user_id=$1 AND kind='contact' AND read_at IS NULL", [req.user.id]))[0].n;
+  }
+  if (can('support')) {
+    out.items.tasks = await one("SELECT t.id,t.title,t.due_at,a.name AS assignee FROM tasks t JOIN users a ON a.id=t.assignee_id WHERE t.status<>'done' AND t.due_at < now() ORDER BY t.due_at LIMIT 5");
+    out.counts.tasksOverdue = (await one("SELECT count(*)::int AS n FROM tasks WHERE status<>'done' AND due_at < now()"))[0].n;
   }
   if (can('finance')) {
     out.items.unpaid = await one(`SELECT i.id, i.period, i.amount_cents, i.due_on, i.created_at, u.name AS student, u.phone, s.name AS school,
@@ -615,9 +930,14 @@ r.get('/attention', wrap(async (req, res) => {
     out.items.hours = await one(`SELECT t.id, t.name, sum(cs.duration_min)::int AS minutes, count(*)::int AS sessions
         FROM class_sessions cs JOIN classes k ON k.id=cs.class_id JOIN users t ON t.id=k.teacher_id
         WHERE cs.status='completed' AND cs.confirmed_at IS NULL GROUP BY t.id ORDER BY minutes DESC LIMIT 6`);
+    out.counts.timesheets = (await one("SELECT count(*)::int AS n FROM shifts WHERE clock_in IS NOT NULL AND clock_out IS NOT NULL AND approved_at IS NULL"))[0].n;
     out.counts.hoursToConfirm = (await one("SELECT count(*)::int AS n FROM class_sessions WHERE status='completed' AND confirmed_at IS NULL"))[0].n;
   }
   if (can('teaching')) {
+    out.counts.noRecording = (await one("SELECT count(*)::int AS n FROM class_sessions cs WHERE cs.status<>'cancelled' AND cs.recording_url IS NULL AND cs.starts_at + (cs.duration_min || ' minutes')::interval < now() AND cs.starts_at > now() - interval '14 days' AND EXISTS (SELECT 1 FROM attendance a WHERE a.session_id=cs.id)"))[0].n;
+    out.counts.unaudited = (await one("SELECT count(*)::int AS n FROM users u WHERE u.role='teacher' AND u.status='active' AND NOT EXISTS (SELECT 1 FROM quality_audits a WHERE a.teacher_id=u.id AND a.created_at > now() - interval '60 days')"))[0].n;
+    out.items.noShows = await require('../noshow').current();
+    out.counts.noShows = out.items.noShows.classes.length + out.items.noShows.shifts.length;
     out.items.unmarked = await one(`SELECT cs.id, cs.topic, cs.starts_at, k.title AS class_title, t.name AS teacher
         FROM class_sessions cs JOIN classes k ON k.id=cs.class_id LEFT JOIN users t ON t.id=k.teacher_id
         WHERE cs.status='scheduled' AND cs.starts_at + (cs.duration_min || ' minutes')::interval < now()
@@ -630,6 +950,8 @@ r.get('/attention', wrap(async (req, res) => {
     out.counts.soon = out.items.soon.length;
   }
   if (can('people')) {
+    out.items.applications = await one("SELECT id,name,email,schools,created_at FROM teacher_applications WHERE status='new' ORDER BY created_at LIMIT 5");
+    out.counts.applications = (await one("SELECT count(*)::int AS n FROM teacher_applications WHERE status='new'"))[0].n;
     out.items.atRisk = await one(`SELECT u.id, u.name, u.phone,
           (SELECT string_agg(DISTINCT e.school_id, ',') FROM enrollments e WHERE e.user_id=u.id AND e.status='active') AS schools,
           GREATEST((SELECT max(updated_at) FROM lesson_progress WHERE user_id=u.id), (SELECT max(marked_at) FROM attendance WHERE user_id=u.id)) AS last_activity
